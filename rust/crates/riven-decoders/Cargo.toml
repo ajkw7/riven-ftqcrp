@@ -1,0 +1,11 @@
+[package]
+name = "riven-decoders"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+
+[lib]
+name = "riven_decoders"
+path = "src/lib.rs"

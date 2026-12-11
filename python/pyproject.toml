@@ -1,0 +1,27 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "riven"
+version = "0.1.0"
+description = "Fault-Tolerant Quantum Computing Research Platform"
+requires-python = ">=3.10"
+license = { text = "Apache-2.0" }
+dependencies = [
+    "numpy>=1.26",
+    "scipy>=1.11",
+    "matplotlib>=3.8",
+]
+
+[project.scripts]
+riven = "riven.cli:main"
+
+[tool.setuptools]
+packages = ["riven", "riven.qabs"]
+
+[tool.setuptools.package-data]
+riven = ["*.pyd", "*.so", "*.pyi"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

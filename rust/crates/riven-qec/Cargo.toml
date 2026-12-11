@@ -1,0 +1,17 @@
+[package]
+name = "riven-qec"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+riven-stabilizer = { path = "../riven-stabilizer" }
+riven-decoders = { path = "../riven-decoders" }
+riven-circuit = { path = "../riven-circuit" }
+riven-hardware = { path = "../riven-hardware" }
+riven-syndrome = { path = "../riven-syndrome" }
+rand = "0.8"
+
+[lib]
+name = "riven_qec"
+path = "src/lib.rs"

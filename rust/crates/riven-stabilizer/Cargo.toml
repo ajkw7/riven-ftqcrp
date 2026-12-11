@@ -1,0 +1,12 @@
+[package]
+name = "riven-stabilizer"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+rand = "0.8"
+
+[lib]
+name = "riven_stabilizer"
+path = "src/lib.rs"

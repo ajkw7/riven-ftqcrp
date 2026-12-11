@@ -1,0 +1,10 @@
+[package]
+name = "riven-circuit"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+rand = "0.8"
+riven-hardware = { path = "../riven-hardware" }
+riven-stabilizer = { path = "../riven-stabilizer" }

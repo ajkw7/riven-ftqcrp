@@ -1,0 +1,129 @@
+name: release
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag (e.g. v0.1.0)"
+        required: true
+        type: string
+      prerelease:
+        description: "Mark GitHub Release as pre-release"
+        required: false
+        default: false
+        type: boolean
+      publish_release:
+        description: "Create/update a GitHub Release with attached artifacts"
+        required: false
+        default: true
+        type: boolean
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build:
+    name: Build (${{ matrix.platform }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            platform: linux-x64
+            archive: tar.gz
+          - os: macos-latest
+            platform: macos-arm64
+            archive: tar.gz
+          - os: windows-latest
+            platform: windows-x64
+            archive: zip
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: rust
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install Python build dependencies
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install pybind11 build wheel
+
+      - name: Build native extensions (Unix)
+        if: runner.os != 'Windows'
+        run: bash scripts/build.sh Release
+
+      - name: Build native extensions (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: pwsh scripts/build.ps1 -Config Release
+
+      - name: Build Python wheel with native extensions
+        run: python -m build --wheel python --outdir dist
+
+      - name: Install Iced system libraries (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libxkbcommon-dev libwayland-dev libgl1-mesa-dev
+
+      - name: Build Iced dashboard
+        run: cargo build --release --manifest-path iced-gui/Cargo.toml
+
+      - name: Package Unix bundle
+        if: runner.os != 'Windows'
+        run: |
+          mkdir -p dist/pkg/python dist/pkg/ui
+          cp -r python/riven dist/pkg/python/
+          cp ui/app.py iced-gui/target/release/riven-gui dist/pkg/ui/
+          cp README.md dist/pkg/
+          tar -C dist/pkg -czf dist/riven-ftqcrp-${{ inputs.tag }}-${{ matrix.platform }}.tar.gz .
+
+      - name: Package Windows bundle
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path dist/pkg/python, dist/pkg/ui | Out-Null
+          Copy-Item -Recurse python/riven dist/pkg/python/
+          Copy-Item ui/app.py, iced-gui/target/release/riven-gui.exe dist/pkg/ui/
+          Copy-Item README.md dist/pkg/
+          Compress-Archive -Path dist/pkg/* -DestinationPath "dist/riven-ftqcrp-${{ inputs.tag }}-${{ matrix.platform }}.zip"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: riven-ftqcrp-${{ matrix.platform }}
+          path: |
+            dist/*.whl
+            dist/riven-ftqcrp-${{ inputs.tag }}-${{ matrix.platform }}.${{ matrix.archive }}
+          if-no-files-found: error
+
+  github-release:
+    name: GitHub Release
+    needs: build
+    if: ${{ inputs.publish_release }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+          merge-multiple: true
+
+      - name: Generate SHA256SUMS.txt
+        working-directory: artifacts
+        run: sha256sum * > SHA256SUMS.txt
+
+      - uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ inputs.tag }}
+          prerelease: ${{ inputs.prerelease }}
+          generate_release_notes: true
+          files: artifacts/*

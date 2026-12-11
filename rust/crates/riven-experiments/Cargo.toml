@@ -1,0 +1,17 @@
+[package]
+name = "riven-experiments"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+riven-qec = { path = "../riven-qec" }
+riven-circuit = { path = "../riven-circuit" }
+riven-hardware = { path = "../riven-hardware" }
+rand = "0.8"
+rayon = "1.10"
+serde = { version = "1", features = ["derive"] }
+
+[lib]
+name = "riven_experiments"
+path = "src/lib.rs"

@@ -1,0 +1,25 @@
+# C++ build
+cpp/build/
+cpp/build_test_default/
+
+# Rust build
+rust/target/
+
+# Compiled Python extensions (rebuilt by scripts/build.ps1 / build.sh)
+python/riven/*.pyd
+python/riven/*.so
+
+# Python
+__pycache__/
+*.pyc
+.pytest_cache/
+python/*.egg-info/
+python/examples/*.png
+
+# Editors / OS
+.vs/
+.vscode/
+*.user
+Thumbs.db
+
+/target/
