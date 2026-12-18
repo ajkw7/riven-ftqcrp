@@ -274,7 +274,7 @@ fn execute_gate(
             events.push(format!("leakage qubit={q}"));
         }
     }
-    if noise.coherent_over_rotation_rad != 0.0 {
+    if noise.coherent_over_rotation_rad.is_finite() && noise.coherent_over_rotation_rad != 0.0 {
         let p = twirl_rotation_to_pauli_prob(noise.coherent_over_rotation_rad).clamp(0.0, 1.0);
         if rng.gen_bool(p) {
             let q = qubits[rng.gen_range(0..qubits.len())];
@@ -282,8 +282,11 @@ fn execute_gate(
             events.push(format!("coherent_error qubit={q}"));
         }
     }
-    if noise.pulse_jitter_scale != 0.0
+    if noise.pulse_jitter_scale.is_finite()
+        && noise.pulse_jitter_scale != 0.0
+        && device.pulse_timing_jitter_ns.is_finite()
         && device.pulse_timing_jitter_ns > 0.0
+        && op_duration_ns.is_finite()
         && op_duration_ns > 0.0
     {
         let angle = (device.pulse_timing_jitter_ns * noise.pulse_jitter_scale / op_duration_ns)
@@ -340,9 +343,13 @@ fn execute_syndrome_round_marker(
     rng: &mut impl Rng,
 ) {
     events.push(format!("syndrome_round {round}"));
-    for leak in leaked.iter_mut() {
-        if *leak && rng.gen_bool(noise.leakage_reset_prob_per_round.clamp(0.0, 1.0)) {
-            *leak = false;
+    if noise.leakage_reset_prob_per_round.is_finite() && noise.leakage_reset_prob_per_round > 0.0
+    {
+        let p_reset = noise.leakage_reset_prob_per_round.clamp(0.0, 1.0);
+        for leak in leaked.iter_mut() {
+            if *leak && rng.gen_bool(p_reset) {
+                *leak = false;
+            }
         }
     }
     apply_correlated_groups(
@@ -670,5 +677,25 @@ mod tests {
             }
         }
         assert!(saw_crosstalk, "expected crosstalk event before final measurement");
+    }
+
+    #[test]
+    fn non_finite_noise_parameters_do_not_panic() {
+        let mut rng = StdRng::seed_from_u64(11);
+        let mut circuit = Circuit::new(1);
+        circuit.h(0).syndrome_round(0).measure(0);
+        let device = DeviceProfile::superconducting_transmon(1, 1);
+        let noise = NoiseConfig {
+            coherent_over_rotation_rad: f64::NAN,
+            pulse_jitter_scale: f64::NAN,
+            leakage_reset_prob_per_round: f64::NAN,
+            leakage_prob_per_gate: f64::NAN,
+            crosstalk_strength_rad: f64::NAN,
+            cosmic_ray_rate_per_shot: f64::NAN,
+            ..NoiseConfig::default()
+        };
+        let mut tableau = StabilizerTableau::new(1);
+        let result = execute_on_tableau(&circuit, &device, &noise, &mut tableau, &mut rng);
+        assert_eq!(result.measurements.len(), 1);
     }
 }

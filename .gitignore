@@ -1,25 +1,48 @@
-# C++ build
+# C++ / CMake build
 cpp/build/
 cpp/build_test_default/
+cpp/out/
+compile_commands.json
+CMakeUserPresets.json
 
 # Rust build
+/target/
 rust/target/
+**/*.rs.bk
+*.pdb
 
 # Compiled Python extensions (rebuilt by scripts/build.ps1 / build.sh)
 python/riven/*.pyd
 python/riven/*.so
+python/riven/*.dylib
 
 # Python
+.venv/
+venv/
 __pycache__/
-*.pyc
+*.py[cod]
+*.egg-info/
 .pytest_cache/
-python/*.egg-info/
+.ruff_cache/
+.mypy_cache/
+.coverage
+htmlcov/
+python/build/
+python/dist/
 python/examples/*.png
 
-# Editors / OS
+# Editors / IDEs
 .vs/
 .vscode/
+.idea/
 *.user
-Thumbs.db
+*.swp
 
-/target/
+# OS
+.DS_Store
+Thumbs.db
+Desktop.ini
+
+# Local environment
+.env
+.env.local

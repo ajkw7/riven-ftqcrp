@@ -229,7 +229,7 @@ fn parse_in<T: std::str::FromStr + PartialOrd + std::fmt::Display>(
     hi: T,
 ) -> Result<T, String> {
     let v: T = parse(value, name)?;
-    if v < lo || v > hi {
+    if !(v >= lo && v <= hi) {
         Err(format!("{name} must be between {lo} and {hi}"))
     } else {
         Ok(v)
@@ -1512,6 +1512,10 @@ mod tests {
                 .contains("strictly less")
         );
         app.rep_p_min = "abc".into();
+        assert!(app.request(Job::RepetitionSweep).is_err());
+        app.rep_p_min = "NaN".into();
+        assert!(app.request(Job::RepetitionSweep).is_err());
+        app.rep_p_min = "inf".into();
         assert!(app.request(Job::RepetitionSweep).is_err());
     }
 
