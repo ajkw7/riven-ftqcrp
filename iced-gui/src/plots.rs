@@ -153,13 +153,16 @@ impl LogPlot {
         self.series
             .iter()
             .flat_map(|s| s.points.iter().copied())
-            .filter(|(x, y)| *x > 0.0 && *y > 0.0)
+            .filter(|(x, y)| x.is_finite() && y.is_finite() && *x > 0.0 && *y > 0.0)
     }
 }
 
 fn decade_bounds(values: impl Iterator<Item = f64>) -> Option<(f64, f64)> {
     let (mut lo, mut hi) = (f64::MAX, f64::MIN);
     for v in values {
+        if !v.is_finite() || v <= 0.0 {
+            continue;
+        }
         lo = lo.min(v.log10());
         hi = hi.max(v.log10());
     }
@@ -266,7 +269,7 @@ impl<Message> canvas::Program<Message> for LogPlot {
             let pts: Vec<Point> = series
                 .points
                 .iter()
-                .filter(|(x, y)| *x > 0.0 && *y > 0.0)
+                .filter(|(x, y)| x.is_finite() && y.is_finite() && *x > 0.0 && *y > 0.0)
                 .map(|(x, y)| to_screen(*x, *y))
                 .collect();
             match series.style {
@@ -376,7 +379,7 @@ impl<Message> canvas::Program<Message> for BarChart {
         let max = self
             .bars
             .iter()
-            .map(|(_, v)| *v)
+            .map(|(_, v)| if v.is_finite() { v.max(0.0) } else { 0.0 })
             .fold(0.0_f64, f64::max)
             .max(1e-12);
         for i in 0..=4 {
@@ -401,7 +404,8 @@ impl<Message> canvas::Program<Message> for BarChart {
         }
         let slot = area.width / self.bars.len() as f32;
         for (i, (name, value)) in self.bars.iter().enumerate() {
-            let h = (value / max) as f32 * area.height;
+            let safe_val = if value.is_finite() { value.max(0.0) } else { 0.0 };
+            let h = (safe_val / max) as f32 * area.height;
             let x = area.x + slot * i as f32 + slot * 0.15;
             frame.fill(
                 &Path::rectangle(
@@ -935,6 +939,10 @@ mod tests {
         assert_eq!(decade_bounds([0.01, 0.4].into_iter()), Some((-2.0, 0.0)));
         assert_eq!(decade_bounds([0.1].into_iter()), Some((-2.0, 0.0)));
         assert_eq!(decade_bounds(std::iter::empty()), None);
+        assert_eq!(
+            decade_bounds([f64::NAN, f64::INFINITY, -1.0, 0.01].into_iter()),
+            Some((-3.0, -1.0))
+        );
     }
 
     #[test]

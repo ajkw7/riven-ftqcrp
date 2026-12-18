@@ -60,7 +60,9 @@ Mat4 crosstalk_zz_unitary(double strength_rad);
 // Multiplicative T1/T2 drift step floored at 0.05.
 double advance_drift(double state, double elapsed_us, double sigma_per_us, double standard_normal_draw);
 
-// Strong depolarizing burst applied to affected qubits.
+// Strong depolarizing burst applied to affected qubits: erasure to the maximally
+// mixed state I/2 with probability `severity` (1.0 = fully randomised), implemented
+// via depolarizing_kraus(3 * severity / 4).
 std::vector<Mat> cosmic_ray_kraus(double severity);
 
 }  // namespace riven::noise

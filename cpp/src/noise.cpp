@@ -171,7 +171,10 @@ double advance_drift(double state, double elapsed_us, double sigma_per_us, doubl
 
 std::vector<Mat> cosmic_ray_kraus(double severity) {
     check_prob(severity, "cosmic_ray_kraus");
-    return depolarizing_kraus(severity);
+    // Erasure to I/2 with probability `severity` (like leakage_kraus): depolarizing_kraus(p)
+    // only reaches the maximally mixed state at p = 3/4, so passing `severity` straight
+    // through made even severity 1.0 a weaker-than-full burst.
+    return depolarizing_kraus(3.0 * severity / 4.0);
 }
 
 }  // namespace riven::noise

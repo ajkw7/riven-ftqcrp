@@ -1,6 +1,8 @@
 #include "riven_cpp/density_matrix.hpp"
 
 #include <algorithm>
+#include <cmath>
+#include <limits>
 #include <set>
 #include <stdexcept>
 
@@ -168,17 +170,30 @@ double DensityMatrix::purity() const {
     return (rho_.array() * rho_.transpose().array()).sum().real();
 }
 
+namespace {
+
+// Square roots of the eigenvalues of a PSD matrix, with roundoff-level eigenvalues
+// zeroed first. sqrt() amplifies noise (sqrt(1e-16) = 1e-8), which otherwise shows up
+// as fidelities like 1.0000000258 for pure states.
+Eigen::VectorXd psd_sqrt_eigenvalues(const Eigen::VectorXd& evals) {
+    double max_ev = evals.size() ? evals.cwiseAbs().maxCoeff() : 0.0;
+    double tol = static_cast<double>(evals.size()) * std::numeric_limits<double>::epsilon() * max_ev;
+    return evals.unaryExpr([tol](double x) { return x > tol ? std::sqrt(x) : 0.0; });
+}
+
+}  // namespace
+
 double DensityMatrix::fidelity(const DensityMatrix& other) const {
     if (other.n_ != n_) throw std::invalid_argument("fidelity: qubit count mismatch");
 
     Eigen::SelfAdjointEigenSolver<Mat> solver(rho_);
-    Eigen::VectorXd evals_d = solver.eigenvalues().cwiseMax(0.0).cwiseSqrt();
+    Eigen::VectorXd evals_d = psd_sqrt_eigenvalues(solver.eigenvalues());
     Vec evals = evals_d.cast<cplx>();
     Mat sqrt_rho = solver.eigenvectors() * evals.asDiagonal() * solver.eigenvectors().adjoint();
 
     Mat M = sqrt_rho * other.rho_ * sqrt_rho;
     Eigen::SelfAdjointEigenSolver<Mat> solver2(M);
-    Eigen::VectorXd m_evals_d = solver2.eigenvalues().cwiseMax(0.0).cwiseSqrt();
+    Eigen::VectorXd m_evals_d = psd_sqrt_eigenvalues(solver2.eigenvalues());
     double s = m_evals_d.sum();
     return s * s;
 }
