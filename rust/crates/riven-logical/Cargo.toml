@@ -1,0 +1,13 @@
+[package]
+name = "riven-logical"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+riven-circuit = { path = "../riven-circuit" }
+riven-decoders = { path = "../riven-decoders" }
+riven-sim = { path = "../riven-sim" }
+riven-syndrome = { path = "../riven-syndrome" }
+rand = "0.8"
+rayon = "1"

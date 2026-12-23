@@ -94,7 +94,7 @@ fn spawn(once: bool) -> Result<Child, String> {
         }
     }
     Err(format!(
-        "could not start the Riven bridge ({}). Build the native cores (scripts/build.ps1) and run `pip install -e python`.",
+        "could not start the Riven bridge ({}). Build the native cores (scripts/build.ps1) and start the app with `uv run --project python`.",
         errors.join("; ")
     ))
 }

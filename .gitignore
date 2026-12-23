@@ -46,3 +46,4 @@ Desktop.ini
 # Local environment
 .env
 .env.local
+*.log

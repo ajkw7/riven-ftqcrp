@@ -22,7 +22,7 @@ try:
 except ImportError as exc:  # pragma: no cover - environment/build issue, not a code path
     raise ImportError(f"Native extension 'riven_rust' is not built. {_BUILD_HINT}") from exc
 
-from . import benchmark, dense_noise, experiments, hardware, history, plugins, qabs, report, viz  # noqa: E402  (must follow native-extension imports)
+from . import benchmark, dense_noise, experiments, hardware, history, logical, plugins, qabs, report, viz  # noqa: E402  (must follow native-extension imports)
 
 
 def status() -> dict[str, str]:
@@ -41,6 +41,7 @@ __all__ = [
     "viz",
     "hardware",
     "history",
+    "logical",
     "benchmark",
     "report",
     "plugins",

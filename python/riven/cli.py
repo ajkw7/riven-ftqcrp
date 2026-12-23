@@ -6,10 +6,9 @@ import argparse
 import csv
 import json
 import sys
-from dataclasses import asdict
 from pathlib import Path
 
-from . import experiments, status, viz
+from . import experiments, report, status, viz
 
 DEFAULT_RATES = (0.01, 0.02, 0.05, 0.1, 0.15, 0.2, 0.3, 0.4)
 
@@ -25,7 +24,7 @@ def _rates(value: str) -> list[float]:
 
 
 def _write_records(records, output: Path | None, output_format: str) -> None:
-    rows = [asdict(record) for record in records]
+    rows = report.with_confidence_intervals(records)
     if output_format == "json":
         content = json.dumps(rows, indent=2) + "\n"
         if output is None:
@@ -106,6 +105,9 @@ def main(argv: list[str] | None = None) -> int:
         )
 
     _write_records(points, args.output, args.format)
+    note = experiments.union_find_note(points)
+    if note:
+        print(f"note: {note}", file=sys.stderr)
     if args.plot:
         viz.plot_threshold_curve(points, save_path=args.plot)
     return 0

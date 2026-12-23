@@ -8,6 +8,10 @@ if(MSVC)
 else()
   add_compile_options(-Wall -Wextra $<$<CONFIG:Release>:-O3>)
 endif()
+if(MINGW)
+  # Python does not look for the MinGW runtime DLLs on PATH, so link them in.
+  add_link_options(-static)
+endif()
 
 include(FetchContent)
 

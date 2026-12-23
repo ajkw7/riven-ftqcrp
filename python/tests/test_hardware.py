@@ -53,3 +53,29 @@ def test_build_noise_config_sets_requested_fields():
 def test_build_noise_config_rejects_unknown_field():
     with pytest.raises(ValueError):
         riven.hardware.build_noise_config(not_a_real_field=1.0)
+
+
+def test_build_noise_config_fidelity_flags_round_trip_and_run():
+    noise = riven.hardware.build_noise_config(
+        gate_fidelity_errors=True,
+        readout_errors=True,
+        reset_errors=True,
+        thermal_excitation=True,
+    )
+    summary = riven.hardware.summarize_noise(noise)
+    assert summary.gate_fidelity_errors is True
+    assert summary.readout_errors is True
+    assert summary.reset_errors is True
+    assert summary.thermal_excitation is True
+    d = summary.to_dict()
+    assert d["gate_fidelity_errors"] is True
+    assert d["readout_errors"] is True
+    assert d["reset_errors"] is True
+    assert d["thermal_excitation"] is True
+
+    device = riven.hardware.build_profile("superconducting_transmon", size=5, cols=1)
+    pts = riven.experiments.run_code_sweep_with_noise(
+        "bit_flip", [0.01], device, noise, trials_per_point=50, seed=7
+    )
+    assert len(pts) == 1
+    assert 0.0 <= pts[0].logical_error_rate <= 1.0

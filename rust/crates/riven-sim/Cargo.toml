@@ -1,0 +1,15 @@
+[package]
+name = "riven-sim"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+riven-circuit = { path = "../riven-circuit" }
+riven-stabilizer = { path = "../riven-stabilizer" }
+nalgebra = "0.35"
+rand = "0.8"
+
+[lib]
+name = "riven_sim"
+path = "src/lib.rs"

@@ -4,7 +4,7 @@ codes, or noise models without modifying riven itself.
 Two ways to register:
 1. Directly, via the `@register_*` decorators (e.g. in a notebook or an
    app that imports riven).
-2. Via a setuptools entry-point group (`riven.plugins` by default) in a
+2. Via a Python entry-point group (`riven.plugins` by default) in a
    separately-installed package's `pyproject.toml`; `load_entry_point_plugins`
    imports each entry point, and the module's own `@register_*` calls at
    import time do the rest.

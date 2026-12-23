@@ -6,12 +6,17 @@ use rand::SeedableRng;
 use rayon::prelude::*;
 use riven_circuit::NoiseConfig;
 use riven_hardware::DeviceProfile;
+use riven_decoders::{BpOsdDecoder, Decoder, NeuralDecoder, TensorNetworkDecoder, TrainOptions};
+use riven_qec::surface::CheckKind;
 use riven_qec::{
+    code_capacity_trial, CssCircuitTrial, CssCode, PauliNoise,
     analytic_logical_error_rate, run_bit_flip_trial, run_bit_flip_trial_with_noise,
-    run_phase_flip_trial_with_noise, run_shor_trial_with_noise, run_steane_trial_with_noise,
-    run_surface_code_trial_multiround_with_noise, run_surface_code_trial_with_noise,
+    run_bit_flip_x_basis_trial_with_noise,
+    run_phase_flip_trial_with_noise, run_shor_trial_with_noise, run_steane_trial_in_basis,
+    run_surface_code_trial_in_basis, run_surface_code_trial_multiround_in_basis,
     DecoderChoice, SurfaceCodeContext,
 };
+use riven_syndrome::CircuitNoise;
 use serde::Serialize;
 
 #[derive(Debug, Clone, Serialize)]
@@ -91,6 +96,9 @@ pub struct GenericSweepPoint {
     /// repetition codes); Shor and the surface code have no simple
     /// analytic formula, so this is `None` for them.
     pub analytic_logical_error_rate: Option<f64>,
+    /// Trials in which union-find did some of the decoding that
+    /// `DecoderChoice::BeliefPropagation` was asked for; `None` for other decoders.
+    pub union_find_trials: Option<usize>,
 }
 
 fn required_qubits(code: &CodeKind) -> usize {
@@ -125,7 +133,28 @@ pub fn run_code_sweep_with_noise(
     device: &DeviceProfile,
     noise: &NoiseConfig,
 ) -> Vec<GenericSweepPoint> {
+    run_code_sweep_in_basis(code, CheckKind::Z, physical_error_rates, trials_per_point, seed, device, noise)
+}
+
+/// As `run_code_sweep_with_noise`, for a logical bit stored in `basis`. Z errors
+/// on the data only show up with `CheckKind::X`, which exists for the bit-flip,
+/// Steane and surface codes.
+pub fn run_code_sweep_in_basis(
+    code: &CodeKind,
+    basis: CheckKind,
+    physical_error_rates: &[f64],
+    trials_per_point: usize,
+    seed: u64,
+    device: &DeviceProfile,
+    noise: &NoiseConfig,
+) -> Vec<GenericSweepPoint> {
     assert!(trials_per_point > 0, "trials_per_point must be > 0");
+    let x_basis = basis == CheckKind::X;
+    assert!(
+        !x_basis || matches!(code, CodeKind::BitFlipRepetition | CodeKind::Steane7 | CodeKind::Surface { .. }),
+        "X-basis trials exist only for the bit-flip, Steane and surface codes"
+    );
+    let label = code.label() + if x_basis { "_x_basis" } else { "" };
     let needed = required_qubits(code);
     assert!(
         device.num_qubits >= needed,
@@ -144,8 +173,18 @@ pub fn run_code_sweep_with_noise(
         .map(|(idx, &p)| {
             let point_seed = seed ^ (idx as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15);
             let mut rng = StdRng::seed_from_u64(point_seed);
+            let mut union_find_trials = None;
 
             let (failures, analytic) = match code {
+                CodeKind::BitFlipRepetition if x_basis => {
+                    let f = (0..trials_per_point)
+                        .filter(|_| {
+                            run_bit_flip_x_basis_trial_with_noise(p, device, noise, &mut rng)
+                                .logical_error()
+                        })
+                        .count();
+                    (f, None)
+                }
                 CodeKind::BitFlipRepetition => {
                     let f = (0..trials_per_point)
                         .filter(|_| {
@@ -178,32 +217,38 @@ pub fn run_code_sweep_with_noise(
                 CodeKind::Steane7 => {
                     let f = (0..trials_per_point)
                         .filter(|_| {
-                            run_steane_trial_with_noise(p, device, noise, &mut rng).logical_error()
+                            run_steane_trial_in_basis(basis, p, device, noise, &mut rng).logical_error()
                         })
                         .count();
                     (f, None)
                 }
                 CodeKind::Surface { decoder, .. } => {
                     let ctx = surface_ctx.as_ref().expect("surface context initialized");
+                    let mut fallbacks = 0;
                     let f = (0..trials_per_point)
                         .filter(|_| {
-                            run_surface_code_trial_with_noise(
-                                ctx, p, *decoder, device, noise, &mut rng,
-                            )
-                            .logical_error()
+                            let trial = run_surface_code_trial_in_basis(
+                                ctx, basis, p, *decoder, device, noise, &mut rng,
+                            );
+                            fallbacks += usize::from(trial.union_find_fallback);
+                            trial.logical_error()
                         })
                         .count();
+                    if *decoder == DecoderChoice::BeliefPropagation {
+                        union_find_trials = Some(fallbacks);
+                    }
                     (f, None)
                 }
             };
 
             GenericSweepPoint {
-                code: code.label(),
+                code: label.clone(),
                 physical_error_rate: p,
                 trials: trials_per_point,
                 logical_failures: failures,
                 logical_error_rate: failures as f64 / trials_per_point as f64,
                 analytic_logical_error_rate: analytic,
+                union_find_trials,
             }
         })
         .collect()
@@ -266,6 +311,32 @@ pub fn run_surface_multiround_sweep_with_noise(
     device: &DeviceProfile,
     noise: &NoiseConfig,
 ) -> Vec<GenericSweepPoint> {
+    run_surface_multiround_sweep_in_basis(
+        distance,
+        CheckKind::Z,
+        decoder,
+        rounds,
+        physical_error_rates,
+        trials_per_point,
+        seed,
+        device,
+        noise,
+    )
+}
+
+/// As `run_surface_multiround_sweep_with_noise`, for a logical bit stored in `basis`.
+#[allow(clippy::too_many_arguments)]
+pub fn run_surface_multiround_sweep_in_basis(
+    distance: usize,
+    basis: CheckKind,
+    decoder: DecoderChoice,
+    rounds: usize,
+    physical_error_rates: &[f64],
+    trials_per_point: usize,
+    seed: u64,
+    device: &DeviceProfile,
+    noise: &NoiseConfig,
+) -> Vec<GenericSweepPoint> {
     assert!(rounds >= 1, "rounds must be >= 1");
     assert!(trials_per_point > 0, "trials_per_point must be > 0");
     let ctx = SurfaceCodeContext::new(distance);
@@ -275,7 +346,13 @@ pub fn run_surface_multiround_sweep_with_noise(
         device.num_qubits,
         ctx.lattice.total_qubits()
     );
-    let label = format!("surface_d{distance}_{decoder:?}_r{rounds}");
+    // Belief propagation only decodes single rounds.
+    let decoder_label = match decoder {
+        DecoderChoice::BeliefPropagation => "BeliefPropagationAsUnionFind".to_string(),
+        other => format!("{other:?}"),
+    };
+    let suffix = if basis == CheckKind::X { "_x_basis" } else { "" };
+    let label = format!("surface_d{distance}_{decoder_label}_r{rounds}{suffix}");
 
     physical_error_rates
         .par_iter()
@@ -285,8 +362,8 @@ pub fn run_surface_multiround_sweep_with_noise(
             let mut rng = StdRng::seed_from_u64(point_seed);
             let failures = (0..trials_per_point)
                 .filter(|_| {
-                    run_surface_code_trial_multiround_with_noise(
-                        &ctx, p, decoder, rounds, device, noise, &mut rng,
+                    run_surface_code_trial_multiround_in_basis(
+                        &ctx, basis, p, decoder, rounds, device, noise, &mut rng,
                     )
                     .logical_error()
                 })
@@ -298,6 +375,107 @@ pub fn run_surface_multiround_sweep_with_noise(
                 logical_failures: failures,
                 logical_error_rate: failures as f64 / trials_per_point as f64,
                 analytic_logical_error_rate: None,
+                union_find_trials: (decoder == DecoderChoice::BeliefPropagation).then_some(trials_per_point),
+            }
+        })
+        .collect()
+}
+
+/// Memory of any CSS code under circuit-level noise, decoded with BP+OSD: the
+/// encoded qubits are held for `rounds` rounds of noisy syndrome extraction (see
+/// [`CssCode::extraction_steps`]). Each of `points` is a rate to report and the
+/// noise to simulate for it. A failure is a flip of any logical qubit.
+pub fn run_css_circuit_sweep(
+    code: &CssCode,
+    rounds: usize,
+    points: &[(f64, CircuitNoise)],
+    trials_per_point: usize,
+    seed: u64,
+) -> Vec<GenericSweepPoint> {
+    assert!(trials_per_point > 0, "trials_per_point must be > 0");
+    const CHUNK: usize = 256;
+    points
+        .par_iter()
+        .enumerate()
+        .map(|(idx, (p, noise))| {
+            let point_seed = seed ^ (idx as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+            let trial = CssCircuitTrial::new(code, rounds, noise);
+            let failures = (0..trials_per_point.div_ceil(CHUNK))
+                .into_par_iter()
+                .map(|chunk| {
+                    let mut rng = StdRng::seed_from_u64(point_seed ^ (chunk as u64 + 1).wrapping_mul(0xD1B5_4A32_D192_ED03));
+                    (0..CHUNK.min(trials_per_point - chunk * CHUNK)).filter(|_| trial.run(&mut rng)).count()
+                })
+                .sum::<usize>();
+            GenericSweepPoint {
+                code: format!("{}_circuit_r{rounds}", code.name),
+                physical_error_rate: *p,
+                trials: trials_per_point,
+                logical_failures: failures,
+                logical_error_rate: failures as f64 / trials_per_point as f64,
+                analytic_logical_error_rate: None,
+                union_find_trials: None,
+            }
+        })
+        .collect()
+}
+
+/// Decoders for general CSS codes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CssDecoder {
+    BpOsd,
+    TensorNetwork,
+    Neural,
+}
+
+/// Code-capacity sweep (perfect syndromes) of any CSS code under Pauli noise with
+/// bias `eta = p_z / (p_x + p_y)`; `eta = 0.5` is depolarizing. A failure is a
+/// flip of any logical qubit. Decoders are rebuilt for every error rate.
+pub fn run_css_sweep(
+    code: &CssCode,
+    decoder: CssDecoder,
+    eta: f64,
+    physical_error_rates: &[f64],
+    trials_per_point: usize,
+    seed: u64,
+) -> Vec<GenericSweepPoint> {
+    assert!(trials_per_point > 0, "trials_per_point must be > 0");
+    physical_error_rates
+        .par_iter()
+        .enumerate()
+        .map(|(idx, &p)| {
+            let point_seed = seed ^ (idx as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+            let noise = PauliNoise::biased(p, eta);
+            let (px, pz) = code.frame_rates(&noise);
+            let build = |kind, rates: Vec<f64>| -> Box<dyn Decoder + Send + Sync> {
+                let problem = code.problem(kind);
+                let mean = (rates.iter().sum::<f64>() / rates.len() as f64).clamp(1e-6, 0.499);
+                match decoder {
+                    CssDecoder::BpOsd => Box::new(BpOsdDecoder::new(problem, mean, 30)),
+                    CssDecoder::TensorNetwork => {
+                        Box::new(TensorNetworkDecoder::new(problem, rates.iter().map(|r| r.clamp(1e-9, 0.499)).collect(), 16))
+                    }
+                    CssDecoder::Neural => Box::new(NeuralDecoder::train(problem, TrainOptions { p: mean, ..Default::default() })),
+                }
+            };
+            let (dx, dz) = (build(CheckKind::Z, px), build(CheckKind::X, pz));
+            let failures = (0..trials_per_point.div_ceil(256))
+                .into_par_iter()
+                .map(|chunk| {
+                    let mut rng = StdRng::seed_from_u64(point_seed ^ (chunk as u64 + 1).wrapping_mul(0xD1B5_4A32_D192_ED03));
+                    (0..256.min(trials_per_point - chunk * 256))
+                        .filter(|_| code_capacity_trial(code, &noise, &*dx, &*dz, &mut rng))
+                        .count()
+                })
+                .sum::<usize>();
+            GenericSweepPoint {
+                code: format!("{}_{decoder:?}", code.name),
+                physical_error_rate: p,
+                trials: trials_per_point,
+                logical_failures: failures,
+                logical_error_rate: failures as f64 / trials_per_point as f64,
+                analytic_logical_error_rate: None,
+                union_find_trials: None,
             }
         })
         .collect()
@@ -306,6 +484,7 @@ pub fn run_surface_multiround_sweep_with_noise(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use rand::Rng;
 
     #[test]
     fn sweep_is_reproducible_across_runs() {
@@ -387,6 +566,19 @@ mod tests {
     }
 
     #[test]
+    fn x_basis_sweeps_show_coherent_errors() {
+        let noise = NoiseConfig { coherent_over_rotation_rad: 0.5, ..NoiseConfig::default() };
+        let surface = CodeKind::Surface { distance: 3, decoder: DecoderChoice::Mwpm };
+        for code in [CodeKind::BitFlipRepetition, CodeKind::Steane7, surface] {
+            let device = riven_qec::default_device(required_qubits(&code));
+            let run = |basis| run_code_sweep_in_basis(&code, basis, &[0.0], 400, 3, &device, &noise).remove(0);
+            let (z, x) = (run(CheckKind::Z), run(CheckKind::X));
+            assert_eq!(z.logical_failures, 0);
+            assert!(x.logical_error_rate > 0.05 && x.code.ends_with("_x_basis"), "{x:?}");
+        }
+    }
+
+    #[test]
     fn surface_distance_sweep_produces_one_series_per_distance() {
         let points =
             run_surface_distance_sweep(&[3, 5], &[0.01, 0.02], 300, DecoderChoice::UnionFind, 11);
@@ -402,5 +594,117 @@ mod tests {
         assert_eq!(points.len(), 2);
         assert_eq!(points[0].logical_error_rate, 0.0);
         assert!(points[0].code.ends_with("_r3"));
+    }
+
+    #[test]
+    fn sweeps_report_when_union_find_replaces_belief_propagation() {
+        let bp = DecoderChoice::BeliefPropagation;
+        let sweep = |decoder| run_code_sweep(&CodeKind::Surface { distance: 3, decoder }, &[0.0, 0.08], 200, 5);
+        assert_eq!(sweep(bp)[0].union_find_trials, Some(0));
+        assert!((1..200).contains(&sweep(bp)[1].union_find_trials.unwrap()));
+        assert_eq!(sweep(DecoderChoice::Mwpm)[1].union_find_trials, None);
+        // Multi-round trials never run belief propagation.
+        let many = |decoder| run_surface_multiround_sweep(3, decoder, 2, &[0.05], 200, 5).remove(0);
+        let (asked, real) = (many(bp), many(DecoderChoice::UnionFind));
+        assert_eq!(asked.logical_failures, real.logical_failures);
+        assert_eq!((asked.union_find_trials, real.union_find_trials), (Some(200), None));
+        assert_eq!(asked.code, "surface_d3_BeliefPropagationAsUnionFind_r2");
+    }
+
+    /// The same numbers are pinned in `python/tests/test_logical.py` and
+    /// `python/tests/test_experiments.py`, so the bindings must agree with this API.
+    #[test]
+    fn seeded_results_shared_with_the_python_tests() {
+        let device = DeviceProfile::superconducting_transmon(17, 1);
+        let noise = NoiseConfig { coherent_over_rotation_rad: 0.1, readout_errors: true, ..NoiseConfig::default() };
+        let run = |basis| {
+            run_surface_multiround_sweep_in_basis(3, basis, DecoderChoice::Mwpm, 2, &[0.02, 0.05], 400, 7, &device, &noise)
+        };
+        let count = |points: Vec<GenericSweepPoint>| points.iter().map(|p| p.logical_failures).collect::<Vec<_>>();
+        let x = run(CheckKind::X);
+        assert_eq!(x[0].code, "surface_d3_Mwpm_r2_x_basis");
+        assert_eq!((count(run(CheckKind::Z)), count(x)), (vec![11, 40], vec![24, 65]));
+        let points = [0.005, 0.02].map(|p| (p, CircuitNoise::uniform(p)));
+        assert_eq!(count(run_css_circuit_sweep(&CssCode::toric(3), 2, &points, 600, 5)), vec![74, 482]);
+    }
+
+    /// Failure rate of a distance-3, two-round Z-basis trial without a tableau:
+    /// flips with probability `p` on data before each round and on every
+    /// measurement outcome, tracked as plain bits. With equal rates all edges of
+    /// the matching graph weigh the same, as in the trial's own decoder.
+    fn two_rounds_by_hand(p: f64, shots: usize) -> f64 {
+        let lattice = riven_qec::SurfaceCodeLattice::new(3);
+        let checks: Vec<_> = lattice.checks.iter().filter(|c| c.kind == CheckKind::Z).collect();
+        let graphs = [2, 3].map(|rounds| lattice.space_time_decoding_graph(CheckKind::Z, rounds));
+        let parity = |bits: &[bool], support: &[usize]| support.iter().fold(false, |a, &q| a ^ bits[q]);
+        let decode = |history: &[Vec<bool>]| {
+            let (graph, nodes) = &graphs[history.len() - 2];
+            let fired = |t: usize, c: usize| history[t][c] ^ (t > 0 && history[t - 1][c]);
+            let events = (0..history.len()).flat_map(|t| (0..checks.len()).map(move |c| (t, c)));
+            let mut defects: Vec<usize> = events.filter(|&(t, c)| fired(t, c)).map(|(t, c)| nodes[&(t, checks[c].ancilla)]).collect();
+            defects.sort_unstable();
+            graph.mwpm_decode_with_pairs(&defects).0
+        };
+        let mut rng = StdRng::seed_from_u64(1);
+        let failures = (0..shots).filter(|_| {
+            let mut data = vec![false; 9];
+            let mut history: Vec<Vec<bool>> = Vec::new();
+            for _ in 0..2 {
+                data.iter_mut().for_each(|b| *b ^= rng.gen_bool(p));
+                history.push(checks.iter().map(|c| parity(&data, &c.data_qubits) ^ rng.gen_bool(p)).collect());
+            }
+            data.iter_mut().for_each(|b| *b ^= rng.gen_bool(p));
+            let last: Vec<bool> = checks.iter().map(|c| parity(&data, &c.data_qubits)).collect();
+            // The readout only counts as another round if it contradicts the last one.
+            if last != history[1] {
+                history.push(last);
+            }
+            for q in decode(&history) {
+                data[q] ^= true;
+            }
+            parity(&data, &lattice.logical_z)
+        });
+        failures.count() as f64 / shots as f64
+    }
+
+    #[test]
+    fn multiround_sweeps_agree_with_independent_simulations() {
+        use riven_logical::spacetime::{failure_rate, memory};
+        let mut device = DeviceProfile::superconducting_transmon(17, 1);
+        let (p, n, shots) = (0.02, 4000, 60_000);
+        let perfect = failure_rate(&memory(3, 2, p, 0.0)[1..], shots, 1);
+        for (readout_errors, misread, want) in [(false, p, perfect), (true, 0.0, perfect), (true, p, two_rounds_by_hand(p, shots))] {
+            let noise = NoiseConfig { readout_errors, ..NoiseConfig::default() };
+            device.measurement_fidelity = 1.0 - misread;
+            let sigma = (want * (1.0 - want) * (1.0 / n as f64 + 1.0 / shots as f64)).sqrt();
+            for basis in [CheckKind::X, CheckKind::Z] {
+                let r = run_surface_multiround_sweep_in_basis(3, basis, DecoderChoice::Mwpm, 2, &[p], n, 9, &device, &noise);
+                let got = r[0].logical_error_rate;
+                assert!((got - want).abs() < 5.0 * sigma, "readout errors {readout_errors}, misread {misread}, {basis:?}: {got} {want}");
+            }
+        }
+    }
+
+    #[test]
+    fn css_circuit_sweeps_suppress_errors() {
+        let points = [0.0, 0.001, 0.02].map(|p| (p, CircuitNoise::uniform(p)));
+        let r = run_css_circuit_sweep(&CssCode::rotated_surface(3), 3, &points, 1000, 1);
+        assert_eq!((r[0].code.as_str(), r[0].logical_failures), ("surface_d3_circuit_r3", 0));
+        assert!(r[1].logical_error_rate < 0.01 && r[2].logical_error_rate > 0.1, "{r:?}");
+    }
+
+    #[test]
+    fn css_sweeps_are_reproducible_and_suppress_errors() {
+        for (code, decoder) in [
+            (CssCode::toric(3), CssDecoder::BpOsd),
+            (CssCode::color_666(3), CssDecoder::TensorNetwork),
+            (CssCode::xzzx(3), CssDecoder::Neural),
+        ] {
+            let run = || run_css_sweep(&code, decoder, 0.5, &[0.0, 0.02, 0.15], 1000, 4);
+            let a = run();
+            assert_eq!(a.iter().map(|p| p.logical_failures).collect::<Vec<_>>(), run().iter().map(|p| p.logical_failures).collect::<Vec<_>>());
+            assert_eq!(a[0].logical_failures, 0, "{}", code.name);
+            assert!(a[1].logical_error_rate < 0.02 && a[2].logical_error_rate > 3.0 * a[1].logical_error_rate, "{a:?}");
+        }
     }
 }

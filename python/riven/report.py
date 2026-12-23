@@ -21,6 +21,9 @@ def wilson_confidence_interval(successes: int, trials: int, z: float = 1.96) -> 
         raise ValueError(f"invalid binomial counts: successes={successes}, trials={trials}")
     if trials == 0:
         return (0.0, 0.0)
+    if successes in (0, trials):  # one bound is exact; rounding would miss it
+        far = z**2 / (trials + z**2)
+        return (0.0, far) if successes == 0 else (1.0 - far, 1.0)
     p = successes / trials
     denom = 1 + z**2 / trials
     center = (p + z**2 / (2 * trials)) / denom
@@ -50,6 +53,15 @@ def two_proportion_z_test(successes_a: int, trials_a: int, successes_b: int, tri
 
 def _rows(records: Sequence[Any]) -> list[dict[str, Any]]:
     return [asdict(r) if is_dataclass(r) else dict(r) for r in records]
+
+
+def with_confidence_intervals(records: Sequence[Any]) -> list[dict[str, Any]]:
+    """Sweep points as dicts, with the 95% Wilson interval of the logical error
+    rate added as `ci_low` and `ci_high`."""
+    rows = _rows(records)
+    for row in rows:
+        row["ci_low"], row["ci_high"] = wilson_confidence_interval(row["logical_failures"], row["trials"])
+    return rows
 
 
 def to_csv(records: Sequence[Any], path: str | Path) -> None:
@@ -123,7 +135,7 @@ def to_hdf5(records: Sequence[Any], path: str | Path, dataset_name: str = "data"
         import h5py
         import numpy as np
     except ImportError as exc:
-        raise ImportError("to_hdf5 requires the optional 'h5py' package (pip install h5py)") from exc
+        raise ImportError("to_hdf5 requires the optional 'h5py' package (uv pip install h5py)") from exc
     rows = _rows(records)
     if not rows:
         return
@@ -168,10 +180,7 @@ def threshold_study(
     from . import experiments
 
     points = experiments.run_surface_distance_sweep(distances, physical_error_rates, trials_per_point, seed, decoder)
-    enriched = []
-    for pt in points:
-        lo, hi = wilson_confidence_interval(pt.logical_failures, pt.trials)
-        enriched.append({**asdict(pt), "ci_low": lo, "ci_high": hi})
+    enriched = with_confidence_intervals(points)
 
     if out_dir is not None:
         out_dir = Path(out_dir)

@@ -7,7 +7,7 @@
 use std::collections::HashMap;
 
 use rand::Rng;
-use riven_circuit::{execute_on_tableau, last_outcomes, Circuit, NoiseConfig};
+use riven_circuit::{execute_in_shot, last_outcomes, Circuit, NoiseConfig, ShotState};
 use riven_decoders::MajorityVoteDecoder3;
 use riven_hardware::DeviceProfile;
 use riven_stabilizer::StabilizerTableau;
@@ -93,14 +93,16 @@ pub fn run_phase_flip_trial_with_noise(
     assert!((0.0..=1.0).contains(&p), "p must be in [0,1]");
     let logical_bit_in = rng.gen_bool(0.5);
     let mut t = StabilizerTableau::new(5);
+    let mut shot = ShotState::for_trial(5, 3);
 
     let encode = build_encode_circuit(logical_bit_in, p, rng);
-    execute_on_tableau(&encode, device, noise, &mut t, rng);
+    execute_in_shot(&encode, device, noise, &mut shot, &mut t, rng);
 
-    let outcomes = last_outcomes(&execute_on_tableau(
-        &build_syndrome_circuit(),
+    let outcomes = last_outcomes(&execute_in_shot(
+        &build_syndrome_circuit().starting_round(0),
         device,
         noise,
+        &mut shot,
         &mut t,
         rng,
     ));
@@ -109,8 +111,9 @@ pub fn run_phase_flip_trial_with_noise(
     let correction = decode_syndrome(&outcomes);
 
     let readout = build_readout_circuit(correction);
-    let outcomes = last_outcomes(&execute_on_tableau(&readout, device, noise, &mut t, rng));
+    let outcomes = last_outcomes(&execute_in_shot(&readout, device, noise, &mut shot, &mut t, rng));
     let logical_bit_out = decode_readout(&outcomes);
+    shot.assert_complete();
 
     PhaseFlipTrialResult {
         logical_bit_in,

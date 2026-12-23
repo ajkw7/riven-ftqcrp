@@ -5,12 +5,12 @@
 use std::collections::HashMap;
 
 use rand::{Rng, SeedableRng};
-use riven_circuit::{execute_on_tableau, last_outcomes, Circuit, Instruction, NoiseConfig};
+use riven_circuit::{execute_in_shot, last_outcomes, Circuit, Instruction, NoiseConfig, ShotState};
 use riven_hardware::DeviceProfile;
 use riven_stabilizer::StabilizerTableau;
 
 use crate::surface::{CheckKind, DecoderChoice, SurfaceCodeContext};
-use crate::{shor, steane, surface};
+use crate::{bacon_shor, shor, steane, surface};
 
 /// A logical qubit's full trial shape, decoupled from any specific code.
 pub trait LogicalQubit {
@@ -32,6 +32,13 @@ pub trait LogicalQubit {
     fn correction_rounds(&self) -> usize;
 
     fn build_syndrome_circuit(&self, round: usize) -> Circuit;
+
+    /// Whether `round` begins a pass over the stabilizers, and so gets a
+    /// `SyndromeRound` marker. Codes that split a pass over two correction
+    /// rounds answer `true` for the first only.
+    fn starts_pass(&self, _round: usize) -> bool {
+        true
+    }
 
     /// Decodes `round`'s syndrome outcomes and builds the resulting
     /// correction circuit.
@@ -104,19 +111,23 @@ fn run_syndrome_and_correct_round(
     round: usize,
     device: &DeviceProfile,
     noise: &NoiseConfig,
+    shot: &mut ShotState,
     t: &mut StabilizerTableau,
     rng: &mut impl Rng,
 ) {
-    let syndrome = code.build_syndrome_circuit(round);
-    let outcomes = last_outcomes(&execute_on_tableau(&syndrome, device, noise, t, rng));
+    let mut syndrome = code.build_syndrome_circuit(round);
+    if code.starts_pass(round) {
+        syndrome = syndrome.starting_round(round);
+    }
+    let outcomes = last_outcomes(&execute_in_shot(&syndrome, device, noise, shot, t, rng));
     let correction = code.build_correction_circuit(round, &outcomes);
-    execute_on_tableau(&correction, device, noise, t, rng);
+    execute_in_shot(&correction, device, noise, shot, t, rng);
 }
 
 /// Runs one trial of any `LogicalQubit`: `prep_rounds()` rounds of
 /// syndrome-extract-and-correct, encode, `correction_rounds()` more such
 /// rounds, then readout -- every phase a `Circuit` run through
-/// `execute_on_tableau`, so `device`/`noise` apply throughout exactly as
+/// `execute_in_shot`, so `device`/`noise` apply throughout exactly as
 /// they do for each code's own `run_*_trial_with_noise`.
 pub fn run_logical_trial(
     code: &impl LogicalQubit,
@@ -127,25 +138,28 @@ pub fn run_logical_trial(
 ) -> LogicalTrialResult {
     assert!((0.0..=1.0).contains(&p), "p must be in [0,1]");
     let mut t = StabilizerTableau::new(code.num_qubits());
+    let rounds = code.prep_rounds() + code.correction_rounds();
+    let mut shot = ShotState::for_trial(code.num_qubits(), 2 + 2 * rounds);
 
     let mut round = 0;
     for _ in 0..code.prep_rounds() {
-        run_syndrome_and_correct_round(code, round, device, noise, &mut t, rng);
+        run_syndrome_and_correct_round(code, round, device, noise, &mut shot, &mut t, rng);
         round += 1;
     }
 
     let logical_bit_in = rng.gen_bool(0.5);
     let encode = code.build_encode_circuit(logical_bit_in, p, rng);
-    execute_on_tableau(&encode, device, noise, &mut t, rng);
+    execute_in_shot(&encode, device, noise, &mut shot, &mut t, rng);
 
     for _ in 0..code.correction_rounds() {
-        run_syndrome_and_correct_round(code, round, device, noise, &mut t, rng);
+        run_syndrome_and_correct_round(code, round, device, noise, &mut shot, &mut t, rng);
         round += 1;
     }
 
     let readout = code.build_readout_circuit();
-    let readout_outcomes = last_outcomes(&execute_on_tableau(&readout, device, noise, &mut t, rng));
+    let readout_outcomes = last_outcomes(&execute_in_shot(&readout, device, noise, &mut shot, &mut t, rng));
     let logical_bit_out = code.decode_readout(&readout_outcomes);
+    shot.assert_complete();
 
     LogicalTrialResult {
         logical_bit_in,
@@ -222,6 +236,53 @@ impl LogicalQubit for PhaseFlipCode {
     }
 }
 
+/// Bacon-Shor \[\[9,1,3\]\] subsystem code, expressed as a `LogicalQubit`.
+/// Round 0 measures horizontal Z-gauges and applies X correction; round 1
+/// measures vertical X-gauges and applies Z correction.
+pub struct BaconShorCode;
+
+impl LogicalQubit for BaconShorCode {
+    fn num_qubits(&self) -> usize {
+        bacon_shor::TOTAL_QUBITS
+    }
+
+    fn build_encode_circuit(&self, logical_bit_in: bool, p: f64, rng: &mut impl Rng) -> Circuit {
+        bacon_shor::build_encode_circuit(logical_bit_in, p, rng)
+    }
+
+    fn correction_rounds(&self) -> usize {
+        2
+    }
+
+    fn build_syndrome_circuit(&self, round: usize) -> Circuit {
+        match round {
+            0 => bacon_shor::build_z_gauge_round(),
+            1 => bacon_shor::build_x_gauge_round(),
+            other => panic!("BaconShorCode has 2 correction rounds, got round {other}"),
+        }
+    }
+
+    fn starts_pass(&self, round: usize) -> bool {
+        round == 0
+    }
+
+    fn build_correction_circuit(&self, round: usize, outcomes: &HashMap<usize, u8>) -> Circuit {
+        match round {
+            0 => bacon_shor::build_z_correction_from_outcomes(outcomes),
+            1 => bacon_shor::build_x_correction_from_outcomes(outcomes),
+            other => panic!("BaconShorCode has 2 correction rounds, got round {other}"),
+        }
+    }
+
+    fn build_readout_circuit(&self) -> Circuit {
+        bacon_shor::build_readout_circuit()
+    }
+
+    fn decode_readout(&self, outcomes: &HashMap<usize, u8>) -> bool {
+        bacon_shor::decode_readout(outcomes)
+    }
+}
+
 /// Shor's \[\[9,1,3\]\] code, expressed as a `LogicalQubit`. Round 0 is the
 /// inner (per-block bit-flip) correction, round 1 the outer (phase-flip)
 /// correction -- reuses `shor`'s own `pub(crate)` circuit builders.
@@ -246,6 +307,10 @@ impl LogicalQubit for ShorCode {
             1 => shor::build_outer_syndrome_circuit(),
             other => panic!("ShorCode has 2 correction rounds, got round {other}"),
         }
+    }
+
+    fn starts_pass(&self, round: usize) -> bool {
+        round == 0
     }
 
     fn build_correction_circuit(&self, round: usize, outcomes: &HashMap<usize, u8>) -> Circuit {
@@ -282,7 +347,7 @@ impl LogicalQubit for SteaneCode {
     }
 
     fn build_encode_circuit(&self, logical_bit_in: bool, p: f64, rng: &mut impl Rng) -> Circuit {
-        steane::build_logical_x_and_noise_circuit(logical_bit_in, p, rng)
+        steane::build_logical_flip_and_noise_circuit(CheckKind::Z, logical_bit_in, p, rng)
     }
 
     fn correction_rounds(&self) -> usize {
@@ -291,7 +356,7 @@ impl LogicalQubit for SteaneCode {
 
     fn build_syndrome_circuit(&self, round: usize) -> Circuit {
         match round {
-            0 => steane::build_prep_syndrome_circuit(),
+            0 => steane::build_prep_syndrome_circuit(CheckKind::Z),
             1 => steane::build_syndrome_circuit(),
             other => {
                 panic!("SteaneCode has 1 prep round and 1 correction round, got round {other}")
@@ -319,7 +384,7 @@ impl LogicalQubit for SteaneCode {
     }
 
     fn build_readout_circuit(&self) -> Circuit {
-        steane::build_readout_circuit()
+        steane::build_readout_circuit(CheckKind::Z)
     }
 
     fn decode_readout(&self, outcomes: &HashMap<usize, u8>) -> bool {
@@ -343,7 +408,13 @@ impl LogicalQubit for SurfaceCode<'_> {
     }
 
     fn build_encode_circuit(&self, logical_bit_in: bool, p: f64, rng: &mut impl Rng) -> Circuit {
-        surface::build_logical_x_and_noise_circuit(&self.ctx.lattice, logical_bit_in, p, rng)
+        surface::build_logical_flip_and_noise_circuit(
+            &self.ctx.lattice,
+            CheckKind::Z,
+            logical_bit_in,
+            p,
+            rng,
+        )
     }
 
     fn correction_rounds(&self) -> usize {
@@ -354,7 +425,7 @@ impl LogicalQubit for SurfaceCode<'_> {
         surface::build_syndrome_circuit(&self.ctx.lattice)
     }
 
-    fn build_correction_circuit(&self, _round: usize, outcomes: &HashMap<usize, u8>) -> Circuit {
+    fn build_correction_circuit(&self, round: usize, outcomes: &HashMap<usize, u8>) -> Circuit {
         let x_syndrome = surface::syndrome_from_outcomes(&self.ctx.lattice, CheckKind::X, outcomes);
         let z_syndrome = surface::syndrome_from_outcomes(&self.ctx.lattice, CheckKind::Z, outcomes);
         let correction_from_x = surface::decode_correction(
@@ -367,7 +438,7 @@ impl LogicalQubit for SurfaceCode<'_> {
             0.05,
             self.decoder,
         );
-        let correction_from_z = surface::decode_correction(
+        let mut correction_from_z = surface::decode_correction(
             &self.ctx.z_graph,
             &self.ctx.z_map,
             &self.ctx.z_node_to_ancilla,
@@ -377,6 +448,10 @@ impl LogicalQubit for SurfaceCode<'_> {
             0.05,
             self.decoder,
         );
+        if round == 0 {
+            // State prep from |0...0>: the Z checks are known, see `surface::prepare`.
+            correction_from_z.clear();
+        }
         surface::build_correction_circuit(
             self.ctx.lattice.total_qubits(),
             &correction_from_x,
@@ -385,11 +460,11 @@ impl LogicalQubit for SurfaceCode<'_> {
     }
 
     fn build_readout_circuit(&self) -> Circuit {
-        surface::build_logical_z_readout_circuit(&self.ctx.lattice)
+        surface::build_readout_circuit(&self.ctx.lattice, CheckKind::Z)
     }
 
     fn decode_readout(&self, outcomes: &HashMap<usize, u8>) -> bool {
-        surface::decode_logical_z(&self.ctx.lattice, outcomes)
+        surface::decode_corrected_readout(self.ctx, outcomes, 0.05, self.decoder)
     }
 }
 

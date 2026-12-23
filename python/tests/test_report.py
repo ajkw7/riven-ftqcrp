@@ -23,6 +23,14 @@ def test_wilson_confidence_interval_rejects_invalid_counts():
         riven.report.wilson_confidence_interval(-1, 5)
 
 
+def test_wilson_confidence_interval_is_useful_at_the_extremes():
+    for trials in (1, 100, 20_000):
+        lo, hi = riven.report.wilson_confidence_interval(0, trials)
+        assert lo == 0.0 and 0.0 < hi < 1.0
+        assert hi == pytest.approx(1.96**2 / (trials + 1.96**2))
+        assert riven.report.wilson_confidence_interval(trials, trials) == pytest.approx((1 - hi, 1.0))
+
+
 def test_two_proportion_z_test_identical_rates_gives_high_p_value():
     z, p_value = riven.report.two_proportion_z_test(50, 100, 50, 100)
     assert abs(z) < 1e-9

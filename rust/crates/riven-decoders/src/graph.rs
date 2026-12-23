@@ -4,12 +4,13 @@
 //! of checks.
 //!
 //! Two graph decoders are provided:
-//! - `mwpm_decode`: exact minimum-weight perfect matching via bitmask DP over
-//!   defect nodes (doubled with boundary twins), capped at `m <= 24` nodes.
+//! - `mwpm_decode`: exact minimum-weight perfect matching (blossom algorithm).
 //! - `union_find_decode`: Delfosse-Nickerson cluster growth followed by exact
-//!   (or greedy fallback) matching within each cluster.
+//!   matching within each cluster.
 
 use std::collections::BTreeMap;
+
+use crate::blossom::min_cost_perfect_matching;
 
 /// One matched pair from a decoder's internal matching, for visualizing
 /// *which* defects a decoder paired together (not just the flattened
@@ -134,10 +135,8 @@ impl DecodingGraph {
         (dist, correction)
     }
 
-    /// Exact minimum-weight perfect matching over `defects` (doubled
-    /// against boundary twins so an odd defect count is allowed whenever
-    /// the graph has a boundary). Panics if the resulting matching problem
-    /// exceeds 24 nodes; use `union_find_decode` for larger defect sets.
+    /// Exact minimum-weight perfect matching over `defects`. Any defect may be
+    /// matched to the boundary if the graph has one, so an odd count is allowed.
     pub fn mwpm_decode(&self, defects: &[usize]) -> Vec<usize> {
         self.mwpm_decode_with_pairs(defects).0
     }
@@ -154,112 +153,62 @@ impl DecodingGraph {
             "odd defect count with no boundary node: no perfect matching exists"
         );
 
-        let mut dist_rows = Vec::with_capacity(k);
-        let mut path_rows = Vec::with_capacity(k);
-        for &d in defects {
-            let (dist, corr) = self.shortest_paths(d);
-            dist_rows.push(dist);
-            path_rows.push(corr);
-        }
-        let boundary_idx = self.boundary_node();
-        let total = if boundary_idx.is_some() { 2 * k } else { k };
-        assert!(
-            total <= 24,
-            "mwpm_decode: {total} matching nodes exceeds the exact solver's limit of 24"
-        );
-
-        let boundary = || boundary_idx.expect("twin node index implies this graph has a boundary");
-        let weight = |a: usize, b: usize| -> f64 {
-            if a < k && b < k {
-                dist_rows[a][defects[b]]
-            } else if a < k {
-                dist_rows[a][boundary()]
-            } else if b < k {
-                dist_rows[b][boundary()]
-            } else {
+        let paths: Vec<(Vec<f64>, Vec<Vec<usize>>)> =
+            defects.iter().map(|&d| self.shortest_paths(d)).collect();
+        let to_boundary = |i: usize| self.boundary_node().map_or(f64::INFINITY, |b| paths[i].0[b]);
+        // Matching two defects may also mean sending both to the boundary, and
+        // an odd set gets one extra vertex (index `k`) that stands for it.
+        let nodes = k + k % 2;
+        let direct = |i: usize, j: usize| paths[i].0[defects[j]];
+        let weight = |i: usize, j: usize| -> f64 {
+            if i == j {
                 0.0
-            }
-        };
-        let path_of = |a: usize, b: usize| -> Vec<usize> {
-            if a < k && b < k {
-                path_rows[a][defects[b]].clone()
-            } else if a < k {
-                path_rows[a][boundary()].clone()
-            } else if b < k {
-                path_rows[b][boundary()].clone()
+            } else if i == k || j == k {
+                to_boundary(i.min(j))
             } else {
-                Vec::new()
+                direct(i, j).min(to_boundary(i) + to_boundary(j))
             }
         };
-
-        let size = 1usize << total;
-        let mut dp = vec![f64::INFINITY; size];
-        let mut parent_pair = vec![(0usize, 0usize); size];
-        dp[0] = 0.0;
-        for mask in 1..size {
-            if mask.count_ones() % 2 != 0 {
-                continue;
-            }
-            let first = mask.trailing_zeros() as usize;
-            let mut best = f64::INFINITY;
-            let mut best_pair = (0, 0);
-            for j in (first + 1)..total {
-                if mask & (1 << j) != 0 {
-                    let rest = mask & !(1 << first) & !(1 << j);
-                    let cost = weight(first, j) + dp[rest];
-                    if cost < best {
-                        best = cost;
-                        best_pair = (first, j);
-                    }
-                }
-            }
-            dp[mask] = best;
-            parent_pair[mask] = best_pair;
+        let mut cost: Vec<Vec<f64>> = (0..nodes)
+            .map(|i| (0..nodes).map(|j| weight(i, j)).collect())
+            .collect();
+        // Unreachable pairs cost more than any matching without one.
+        let max = cost.iter().flatten().copied().filter(|c| c.is_finite()).fold(0.0, f64::max);
+        for c in cost.iter_mut().flatten().filter(|c| c.is_infinite()) {
+            *c = (max + 1.0) * nodes as f64;
         }
+        let mate = min_cost_perfect_matching(&cost);
 
-        let mut mask = size - 1;
         let mut correction = Vec::new();
         let mut pairs = Vec::new();
-        if dp[mask].is_infinite() {
+        let matched = || (0..nodes).filter(|&i| i < mate[i]).map(|i| (i, mate[i]));
+        if matched().any(|(i, j)| weight(i, j).is_infinite()) {
             return (correction, pairs);
         }
-        for _ in 0..total {
-            if mask == 0 {
-                break;
-            }
-            let (a, b) = parent_pair[mask];
-            let qubits = path_of(a, b);
-            xor_extend(&mut correction, &qubits);
-            match (a < k, b < k) {
-                (true, true) => pairs.push(MatchedPair {
-                    a: defects[a],
-                    b: Some(defects[b]),
-                    qubits,
-                }),
-                (true, false) => pairs.push(MatchedPair {
-                    a: defects[a],
+        for (i, j) in matched() {
+            if j < k && direct(i, j) <= to_boundary(i) + to_boundary(j) {
+                pairs.push(MatchedPair {
+                    a: defects[i],
+                    b: Some(defects[j]),
+                    qubits: paths[i].1[defects[j]].clone(),
+                });
+            } else {
+                let boundary = self.boundary_node().expect("matched to the boundary");
+                pairs.extend([i, j].into_iter().filter(|&d| d < k).map(|d| MatchedPair {
+                    a: defects[d],
                     b: None,
-                    qubits,
-                }),
-                (false, true) => pairs.push(MatchedPair {
-                    a: defects[b],
-                    b: None,
-                    qubits,
-                }),
-                (false, false) => {} // both boundary twins: no real defect involved
+                    qubits: paths[d].1[boundary].clone(),
+                }));
             }
-            mask &= !(1 << a);
-            mask &= !(1 << b);
         }
-        debug_assert_eq!(
-            mask, 0,
-            "mwpm_decode: matching reconstruction did not fully unwind"
-        );
+        for pair in &pairs {
+            xor_extend(&mut correction, &pair.qubits);
+        }
         (correction, pairs)
     }
 
     /// Greedy nearest-available-partner matching (always terminates regardless
-    /// of defect count; fallback for clusters too large for exact MWPM).
+    /// of defect count). Not exact: a cheap alternative to `mwpm_decode`.
     pub fn greedy_match_decode(&self, defects: &[usize]) -> Vec<usize> {
         self.greedy_match_decode_with_pairs(defects).0
     }
@@ -442,16 +391,7 @@ impl DecodingGraph {
         let mut correction = Vec::new();
         let mut pairs = Vec::new();
         for group in groups.into_values() {
-            let matching_nodes = if self.has_boundary {
-                2 * group.len()
-            } else {
-                group.len()
-            };
-            let (sub, sub_pairs) = if matching_nodes <= 24 {
-                self.mwpm_decode_with_pairs(&group)
-            } else {
-                self.greedy_match_decode_with_pairs(&group)
-            };
+            let (sub, sub_pairs) = self.mwpm_decode_with_pairs(&group);
             xor_extend(&mut correction, &sub);
             pairs.extend(sub_pairs);
         }
@@ -615,8 +555,91 @@ mod tests {
         );
     }
 
+    /// Cheapest way to match every defect to another one or to the boundary, by
+    /// dynamic programming over subsets.
+    fn exact_cost(g: &DecodingGraph, defects: &[usize]) -> f64 {
+        let dist: Vec<Vec<f64>> = defects.iter().map(|&d| g.shortest_paths(d).0).collect();
+        let mut best = vec![f64::INFINITY; 1 << defects.len()];
+        best[0] = 0.0;
+        for set in 1usize..best.len() {
+            let i = set.trailing_zeros() as usize;
+            let rest = set & (set - 1);
+            if let Some(b) = g.boundary_node() {
+                best[set] = best[rest] + dist[i][b];
+            }
+            for j in (i + 1..defects.len()).filter(|j| rest >> j & 1 == 1) {
+                best[set] = best[set].min(best[rest & !(1 << j)] + dist[i][defects[j]]);
+            }
+        }
+        best[best.len() - 1]
+    }
+
     #[test]
-    fn greedy_fallback_terminates_on_large_defect_sets() {
+    fn mwpm_agrees_with_the_exact_solver_on_random_graphs() {
+        use rand::rngs::StdRng;
+        use rand::{Rng, SeedableRng};
+        let mut rng = StdRng::seed_from_u64(17);
+        let (mut unmatched, mut largest) = (0, 0);
+        for trial in 0..1500 {
+            let n = rng.gen_range(2..16);
+            let has_boundary = trial % 3 != 0;
+            let mut g = DecodingGraph::new(n, has_boundary);
+            // One qubit per edge, so a correction's weight and syndrome can be read back.
+            let mut edges: Vec<(Vec<usize>, f64)> = Vec::new();
+            for _ in 0..rng.gen_range(n / 2..3 * n) {
+                let (a, b) = (rng.gen_range(0..n), rng.gen_range(0..n));
+                // Few distinct weights half the time, to force ties.
+                let w = if trial % 2 == 0 { f64::from(rng.gen_range(0..4)) } else { rng.gen_range(0.0..14.0) };
+                if a != b {
+                    g.add_edge(a, b, w, vec![edges.len()]);
+                    edges.push((vec![a, b], w));
+                } else if has_boundary {
+                    g.add_boundary_edge(a, w, vec![edges.len()]);
+                    edges.push((vec![a], w));
+                }
+            }
+            let mut defects: Vec<usize> = (0..n).filter(|_| rng.gen_bool(0.6)).collect();
+            if !has_boundary && defects.len() % 2 == 1 {
+                defects.pop();
+            }
+            let (correction, pairs) = g.mwpm_decode_with_pairs(&defects);
+            let exact = exact_cost(&g, &defects);
+            if exact.is_infinite() {
+                assert!(correction.is_empty() && pairs.is_empty());
+                unmatched += 1;
+                continue;
+            }
+            largest = largest.max(defects.len());
+            let paired: f64 = pairs
+                .iter()
+                .map(|p| g.shortest_paths(p.a).0[p.b.unwrap_or(n)])
+                .sum();
+            assert!((paired - exact).abs() < 1e-4, "trial {trial}: {paired} vs {exact}");
+            let weight: f64 = correction.iter().map(|&e| edges[e].1).sum();
+            assert!(weight <= exact + 1e-4);
+            let mut fired = vec![false; n];
+            for &c in correction.iter().flat_map(|&e| &edges[e].0) {
+                fired[c] ^= true;
+            }
+            assert_eq!((0..n).filter(|&c| fired[c]).collect::<Vec<_>>(), defects);
+        }
+        assert!(unmatched > 0 && largest >= 12, "{unmatched} {largest}");
+    }
+
+    #[test]
+    fn mwpm_has_no_defect_limit() {
+        // A 60-node line without a boundary: pairs (0, 2), (4, 6), ... are optimal.
+        let mut g = DecodingGraph::new(60, false);
+        for i in 0..59 {
+            g.add_edge(i, i + 1, 1.0, vec![i]);
+        }
+        let defects: Vec<usize> = (0..60).step_by(2).collect();
+        assert_eq!(g.mwpm_decode(&defects).len(), 30);
+        assert_eq!(g.union_find_decode(&defects).len(), 30);
+    }
+
+    #[test]
+    fn greedy_matching_terminates_on_large_defect_sets() {
         let mut g = DecodingGraph::new(30, false);
         for i in 0..29 {
             g.add_edge(i, i + 1, 1.0, vec![100 + i]);

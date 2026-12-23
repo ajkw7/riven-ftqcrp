@@ -24,16 +24,18 @@ from __future__ import annotations
 import json
 import math
 import sys
+import warnings
 from dataclasses import asdict
 from datetime import datetime
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any, Callable, Sequence
 
 import numpy as np
 
 import riven
 
 CODE_REQUIRED_QUBITS = {"bit_flip": 5, "phase_flip": 5, "shor9": 17, "steane7": 13}
+MAX_TRACE_QUBITS = 32
 BLOCH_GATES = ("H", "X", "Y", "Z", "S", "Sdg", "T", "Tdg")
 
 
@@ -56,13 +58,19 @@ def _positive_int(args: dict[str, Any], key: str) -> int:
     return value
 
 
+def _notes(points: Sequence[Any]) -> list[str]:
+    note = riven.experiments.union_find_note(points)
+    return [note] if note else []
+
+
 # --- handlers ---------------------------------------------------------------
 
 
 def op_choices(_args: dict[str, Any]) -> dict[str, Any]:
     return {
-        "codes": list(riven.experiments.CODE_CHOICES),
-        "decoders": list(riven.experiments.DECODER_CHOICES),
+        "codes": riven.experiments.available_codes(),
+        "decoders": riven.experiments.available_decoders(),
+        "noise_models": riven.experiments.available_noise_models(),
         "presets": riven.hardware.list_presets(),
         "bloch_gates": list(BLOCH_GATES),
         "status": riven.status(),
@@ -74,7 +82,7 @@ def op_repetition_sweep(args: dict[str, Any]) -> dict[str, Any]:
     points = riven.experiments.run_repetition_code_sweep(
         ps, trials_per_point=_positive_int(args, "trials"), seed=int(args["seed"])
     )
-    return {"points": [asdict(p) for p in points]}
+    return {"points": riven.report.with_confidence_intervals(points)}
 
 
 def _surface_lattice(distance: int):
@@ -109,6 +117,15 @@ def op_surface_trial(args: dict[str, Any]) -> dict[str, Any]:
     lattice = _surface_lattice(int(args["distance"]))
     p, seed, decoder = float(args["p"]), int(args["seed"]), str(args["decoder"])
     rounds = args.get("rounds")
+    if decoder not in riven.experiments.DECODER_CHOICES and decoder in riven.plugins.list_decoders():
+        decoder_fn = riven.plugins.get_decoder(decoder)
+        n_rounds = 1 if rounds is None else _positive_int(args, "rounds")
+        res = riven.experiments._run_surface_trial_with_plugin_decoder(
+            lattice, p, seed, decoder_fn, rounds=n_rounds
+        )
+        res["lattice"] = _lattice_geometry(lattice)
+        res["decoder_used"] = decoder
+        return res
     if rounds is None:
         result = lattice.run_trial(p, seed, decoder)
         total_rounds = 1
@@ -117,7 +134,12 @@ def op_surface_trial(args: dict[str, Any]) -> dict[str, Any]:
         result = lattice.run_multiround_trial(p, seed, _positive_int(args, "rounds"), decoder)
         total_rounds = result.rounds
         blips = result.num_measurement_blips
+    decoder_used = decoder
+    if result.union_find_fallback:
+        # Belief propagation decodes single rounds only.
+        decoder_used = f"{decoder}, with union_find where it failed" if rounds is None else f"union_find (for {decoder})"
     return {
+        "decoder_used": decoder_used,
         "lattice": _lattice_geometry(lattice),
         "rounds": total_rounds,
         "logical_bit_in": int(result.logical_bit_in),
@@ -165,22 +187,43 @@ def op_hardware_profile(args: dict[str, Any]) -> dict[str, Any]:
 def op_noise_sweep(args: dict[str, Any]) -> dict[str, Any]:
     code = str(args["code"])
     distance = int(args["distance"])
-    required = surface_code_qubits(distance) if code == "surface" else CODE_REQUIRED_QUBITS[code]
+    if code == "surface":
+        required = surface_code_qubits(distance)
+    elif code in CODE_REQUIRED_QUBITS:
+        required = CODE_REQUIRED_QUBITS[code]
+    elif code in riven.plugins.list_codes():
+        required = int(getattr(riven.plugins.get_code(code), "required_qubits", 5))
+    else:
+        raise ValueError(f"unknown code {code!r}")
     device = riven.hardware.build_profile(str(args["preset"]), size=required, cols=1)
-    noise = riven.hardware.build_noise_config(
-        idle_decay=bool(args["idle_decay"]),
-        leakage_prob_per_gate=float(args["leakage"]),
-        coherent_over_rotation_rad=float(args["coherent"]),
-        crosstalk_strength_rad=float(args["crosstalk"]),
-        cosmic_ray_rate_per_shot=float(args["cosmic_ray"]),
-    )
+    noise_model = args.get("noise_model")
+    if noise_model:
+        noise: Any = str(noise_model)
+    else:
+        noise = riven.hardware.build_noise_config(
+            idle_decay=bool(args["idle_decay"]),
+            leakage_prob_per_gate=float(args["leakage"]),
+            coherent_over_rotation_rad=float(args["coherent"]),
+            crosstalk_strength_rad=float(args["crosstalk"]),
+            cosmic_ray_rate_per_shot=float(args["cosmic_ray"]),
+            gate_fidelity_errors=bool(args.get("gate_fidelity_errors", False)),
+            readout_errors=bool(args.get("readout_errors", False)),
+            reset_errors=bool(args.get("reset_errors", False)),
+            thermal_excitation=bool(args.get("thermal_excitation", False)),
+        )
     ps = _geomspace(0.001, 0.2, 6)
-    points = riven.experiments.run_code_sweep_with_noise(
-        code, ps, device, noise,
-        trials_per_point=_positive_int(args, "trials"), seed=int(args["seed"]),
-        distance=distance, decoder=str(args["decoder"]),
-    )
-    return {"points": [asdict(p) for p in points]}
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        points = riven.experiments.run_code_sweep_with_noise(
+            code, ps, device, noise,
+            trials_per_point=_positive_int(args, "trials"), seed=int(args["seed"]),
+            distance=distance, decoder=str(args["decoder"]), basis=str(args.get("basis", "z")),
+        )
+    return {
+        "points": riven.report.with_confidence_intervals(points),
+        "warnings": [str(w.message) for w in caught],
+        "notes": _notes(points),
+    }
 
 
 def op_benchmark(args: dict[str, Any]) -> dict[str, Any]:
@@ -191,17 +234,9 @@ def op_benchmark(args: dict[str, Any]) -> dict[str, Any]:
         codes, float(args["p"]), _positive_int(args, "trials"), int(args["seed"]),
         int(args["distance"]), str(args["decoder"]),
     )
-    return {
-        "results": [
-            {
-                "label": r.label,
-                "runtime_seconds": r.runtime_seconds,
-                "peak_memory_bytes": r.peak_memory_bytes,
-                "logical_error_rate": r.logical_error_rate,
-            }
-            for r in results
-        ]
-    }
+    rows = riven.report.with_confidence_intervals(results)
+    keys = ("label", "runtime_seconds", "peak_memory_bytes", "logical_error_rate", "ci_low", "ci_high")
+    return {"results": [{key: row[key] for key in keys} for row in rows], "notes": _notes(results)}
 
 
 def op_circuit_diagram(args: dict[str, Any]) -> dict[str, Any]:
@@ -213,13 +248,22 @@ def op_circuit_diagram(args: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def op_circuit_trace(args: dict[str, Any]) -> dict[str, Any]:
+    """Runs an edited circuit once and reports every qubit after each gate."""
+    num_qubits = _positive_int(args, "num_qubits")
+    if num_qubits > MAX_TRACE_QUBITS:
+        raise ValueError(f"gate-by-gate playback supports up to {MAX_TRACE_QUBITS} qubits, this circuit has {num_qubits}")
+    steps = riven.logical.trace_circuit(num_qubits, args["instructions"], seed=int(args.get("seed", 0)))
+    return {"steps": [asdict(s) for s in steps]}
+
+
 def _history_rows(args: dict[str, Any]):
     history = riven.history.default_history()
     code = args.get("code") or None
     limit = int(args.get("limit", 200))
     if not 1 <= limit <= 10_000:
         raise ValueError("row limit must be between 1 and 10000")
-    return history, history.query(code=code, limit=limit)
+    return history, riven.report.with_confidence_intervals(history.query(code=code, limit=limit))
 
 
 def op_history(args: dict[str, Any]) -> dict[str, Any]:
@@ -235,6 +279,9 @@ def op_history(args: dict[str, Any]) -> dict[str, Any]:
                 "trials": row["trials"],
                 "logical_failures": row["logical_failures"],
                 "logical_error_rate": row["logical_error_rate"],
+                "ci_low": row["ci_low"],
+                "ci_high": row["ci_high"],
+                "union_find_trials": row["union_find_trials"],
             }
             for row in rows
         ],
@@ -265,6 +312,7 @@ HANDLERS: dict[str, Callable[[dict[str, Any]], Any]] = {
     "noise_sweep": op_noise_sweep,
     "benchmark": op_benchmark,
     "circuit_diagram": op_circuit_diagram,
+    "circuit_trace": op_circuit_trace,
     "history": op_history,
     "history_export": op_history_export,
 }

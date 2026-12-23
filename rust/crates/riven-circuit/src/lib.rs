@@ -10,7 +10,8 @@ pub mod schedule;
 
 pub use ir::{Circuit, Instruction};
 pub use noise::{
-    execute_on_tableau, last_outcomes, CorrelatedErrorGroup, ExecutionResult, NoiseConfig,
+    estimate_flip_rates, estimate_flip_rates_at_gates, execute_in_shot, execute_on_tableau,
+    last_outcomes, CorrelatedErrorGroup, ExecutionResult, FlipRates, NoiseConfig, ShotState,
 };
 pub use schedule::{
     detect_crosstalk, idle_windows, schedule, CrosstalkEvent, IdleWindow, Schedule, ScheduledOp,

@@ -21,11 +21,8 @@ done
 
 PY_EXE="${PYTHON:-}"
 if [ -z "$PY_EXE" ]; then
-  if command -v python3 >/dev/null 2>&1; then
-    PY_EXE="$(python3 -c 'import sys; print(sys.executable)')"
-  else
-    PY_EXE="$(python -c 'import sys; print(sys.executable)')"
-  fi
+  # The extensions only work with the Python they are built for, so use the project's own.
+  PY_EXE="$(uv run --project "$ROOT/python" python -c 'import sys; print(sys.executable)')"
 fi
 
 OS="$(uname -s)"
@@ -63,4 +60,4 @@ else
   cp "$ROOT/rust/target/$RUST_OUT_DIR/libriven_rust.so" "$ROOT/python/riven/riven_rust.so"
 fi
 
-echo "==> Done. Verify with: $PY_EXE -c \"import sys; sys.path.insert(0,'python'); import riven; print(riven.status())\""
+echo "==> Done. Verify with: uv run --project python python -c \"import riven; print(riven.status())\""

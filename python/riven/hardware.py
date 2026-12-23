@@ -105,6 +105,10 @@ NOISE_FIELDS = (
     "crosstalk_strength_rad",
     "pulse_jitter_scale",
     "cosmic_ray_rate_per_shot",
+    "gate_fidelity_errors",
+    "readout_errors",
+    "reset_errors",
+    "thermal_excitation",
 )
 
 
@@ -133,6 +137,10 @@ class NoiseSummary:
     crosstalk_strength_rad: float
     pulse_jitter_scale: float
     cosmic_ray_rate_per_shot: float
+    gate_fidelity_errors: bool = False
+    readout_errors: bool = False
+    reset_errors: bool = False
+    thermal_excitation: bool = False
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -145,6 +153,10 @@ class NoiseSummary:
             "crosstalk_strength_rad": self.crosstalk_strength_rad,
             "pulse_jitter_scale": self.pulse_jitter_scale,
             "cosmic_ray_rate_per_shot": self.cosmic_ray_rate_per_shot,
+            "gate_fidelity_errors": self.gate_fidelity_errors,
+            "readout_errors": self.readout_errors,
+            "reset_errors": self.reset_errors,
+            "thermal_excitation": self.thermal_excitation,
         }
 
 
@@ -161,4 +173,8 @@ def summarize_noise(noise) -> NoiseSummary:
         crosstalk_strength_rad=noise.crosstalk_strength_rad,
         pulse_jitter_scale=noise.pulse_jitter_scale,
         cosmic_ray_rate_per_shot=noise.cosmic_ray_rate_per_shot,
+        gate_fidelity_errors=noise.gate_fidelity_errors,
+        readout_errors=noise.readout_errors,
+        reset_errors=noise.reset_errors,
+        thermal_excitation=noise.thermal_excitation,
     )

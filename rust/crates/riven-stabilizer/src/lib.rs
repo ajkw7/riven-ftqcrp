@@ -276,7 +276,8 @@ impl StabilizerTableau {
 
         if let Some(p) = random_row {
             for i in 0..2 * n {
-                if i != p && Self::bit(&self.x, i * self.words, word, mask) {
+                // Row `p - n` anticommutes with row `p`, and is replaced below.
+                if i != p && i != p - n && Self::bit(&self.x, i * self.words, word, mask) {
                     self.rowsum(i, p);
                 }
             }
@@ -335,6 +336,22 @@ mod tests {
     use super::*;
     use rand::rngs::StdRng;
     use rand::SeedableRng;
+
+    #[test]
+    fn measuring_a_y_eigenstate_does_not_panic() {
+        let mut ones = 0;
+        for seed in 0..200 {
+            let mut rng = StdRng::seed_from_u64(seed);
+            let mut t = StabilizerTableau::new(1);
+            t.h(0);
+            t.s(0);
+            t.h(0);
+            let outcome = t.measure(0, &mut rng);
+            assert_eq!(t.measure(0, &mut rng), outcome);
+            ones += outcome;
+        }
+        assert!((60..140).contains(&ones), "{ones}");
+    }
 
     #[test]
     fn identity_tableau_stabilizers() {

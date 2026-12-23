@@ -1,13 +1,73 @@
 //! Interchangeable QEC decoders mapping measured syndromes to proposed
 //! physical-qubit corrections (majority vote, lookup table, MWPM, union-find,
-//! and belief propagation).
+//! belief propagation with ordered statistics, tensor network, and a trained
+//! neural network).
 
 use std::collections::HashMap;
 
+pub mod blossom;
 pub mod bp;
+pub mod gf2;
 pub mod graph;
+pub mod neural;
+pub mod osd;
+pub mod tensor_network;
 pub use bp::{belief_propagation_decode, ParityCheckMatrix};
+pub use neural::{NeuralDecoder, TrainOptions};
+pub use osd::BpOsdDecoder;
+pub use tensor_network::TensorNetworkDecoder;
 pub use graph::{Decoder, DecodingGraph, MatchedPair, MwpmDecoder, UnionFindDecoder};
+
+/// One error type of a CSS code as a classical decoding problem: which qubits
+/// each check covers, plus the logical structure class-based decoders need.
+#[derive(Debug, Clone)]
+pub struct DecodingProblem {
+    pub checks: ParityCheckMatrix,
+    /// Supports whose parity against an error gives its logical class.
+    pub logical_tests: Vec<Vec<usize>>,
+    /// Undetectable errors with `logical_ops[i]` flipping only `logical_tests[i]`.
+    pub logical_ops: Vec<Vec<usize>>,
+}
+
+impl DecodingProblem {
+    pub fn syndrome(&self, error: &[bool]) -> Vec<bool> {
+        parities(&self.checks.checks, error)
+    }
+
+    pub fn logical_class(&self, error: &[bool]) -> Vec<bool> {
+        parities(&self.logical_tests, error)
+    }
+
+    fn defects_to_syndrome(&self, defects: &[usize]) -> Vec<bool> {
+        let mut s = vec![false; self.checks.checks.len()];
+        for &d in defects {
+            s[d] ^= true;
+        }
+        s
+    }
+
+    /// Moves `error` into logical class `target` using the logical operators.
+    fn shift_to_class(&self, error: &mut [bool], target: &[bool]) {
+        let current = self.logical_class(error);
+        for (i, op) in self.logical_ops.iter().enumerate() {
+            if current[i] != target[i] {
+                for &q in op {
+                    error[q] ^= true;
+                }
+            }
+        }
+    }
+}
+
+fn parities(rows: &[Vec<usize>], error: &[bool]) -> Vec<bool> {
+    rows.iter()
+        .map(|r| r.iter().fold(false, |acc, &q| acc ^ error[q]))
+        .collect()
+}
+
+fn support(bits: &[bool]) -> Vec<usize> {
+    (0..bits.len()).filter(|&i| bits[i]).collect()
+}
 
 /// Specialized decoder for the 3-qubit bit-flip repetition code: given the
 /// two adjacent-parity syndrome bits (Z0Z1, Z1Z2), returns the qubit to
