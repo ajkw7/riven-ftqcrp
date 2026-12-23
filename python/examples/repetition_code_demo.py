@@ -2,7 +2,7 @@
 repetition code, exercising the full layered stack (Rust stabilizer sim ->
 QEC code -> decoder -> experiment sweep -> Python viz).
 
-Run from the python/ directory: python examples/repetition_code_demo.py
+Run from the python/ directory: uv run examples/repetition_code_demo.py
 """
 
 from __future__ import annotations

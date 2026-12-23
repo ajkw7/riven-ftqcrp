@@ -15,5 +15,8 @@ riven-qec = { path = "../riven-qec" }
 riven-experiments = { path = "../riven-experiments" }
 riven-hardware = { path = "../riven-hardware" }
 riven-circuit = { path = "../riven-circuit" }
+riven-logical = { path = "../riven-logical" }
+riven-sim = { path = "../riven-sim" }
+riven-syndrome = { path = "../riven-syndrome" }
 rand = "0.8"
 pyo3 = { version = "0.29", features = ["extension-module"] }

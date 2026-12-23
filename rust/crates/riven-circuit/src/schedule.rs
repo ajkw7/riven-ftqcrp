@@ -10,7 +10,7 @@
 use crate::ir::{Circuit, Instruction};
 use riven_hardware::DeviceProfile;
 
-const TWO_QUBIT_NATIVE_NAMES: &[&str] = &["cx", "cz", "ms", "bs"];
+pub(crate) const TWO_QUBIT_NATIVE_NAMES: &[&str] = &["cx", "cz", "ms", "bs"];
 
 fn representative_duration_ns(device: &DeviceProfile, two_qubit: bool) -> f64 {
     // Zero-duration entries are virtual/frame gates (e.g. a software-only
@@ -62,7 +62,8 @@ pub struct Schedule {
 }
 
 /// Greedy list scheduling: each instruction starts as soon as every qubit it
-/// touches is free, respecting program order per qubit.
+/// touches is free, respecting program order per qubit. A `SyndromeRound`
+/// marker waits for all qubits and holds back everything after it.
 pub fn schedule(circuit: &Circuit, device: &DeviceProfile) -> Schedule {
     let mut qubit_free_at = vec![0.0_f64; circuit.num_qubits];
     let mut ops = Vec::with_capacity(circuit.instructions.len());
@@ -72,6 +73,7 @@ pub fn schedule(circuit: &Circuit, device: &DeviceProfile) -> Schedule {
             Instruction::Barrier { qubits } if qubits.is_empty() => {
                 (0..circuit.num_qubits).collect()
             }
+            Instruction::SyndromeRound { .. } => (0..circuit.num_qubits).collect(),
             other => other.qubits(),
         };
         let start = sync_qubits
@@ -210,6 +212,24 @@ mod tests {
         let sched = schedule(&c, &test_device());
         assert_eq!(sched.ops[0].start_ns, 0.0);
         assert_eq!(sched.ops[1].start_ns, 0.0);
+    }
+
+    #[test]
+    fn round_markers_keep_their_place_in_the_program() {
+        let mut c = Circuit::new(3);
+        c.h(0).h(0).cnot(0, 1).syndrome_round(1).h(2).h(0);
+        let sched = schedule(&c, &test_device());
+        let marker = sched.ops[3].start_ns;
+        assert!(marker > 0.0);
+        assert!(sched.ops[..3].iter().all(|op| op.start_ns + op.duration_ns <= marker));
+        assert!(sched.ops[4..].iter().all(|op| op.start_ns >= marker));
+
+        // In front of a circuit it changes nothing.
+        let mut plain = Circuit::new(3);
+        plain.h(0).cnot(0, 1).h(2);
+        let marked = schedule(&plain.clone().starting_round(0), &test_device());
+        let starts = |s: &Schedule| s.ops.iter().map(|op| op.start_ns).collect::<Vec<_>>();
+        assert_eq!(starts(&marked)[1..], starts(&schedule(&plain, &test_device()))[..]);
     }
 
     #[test]

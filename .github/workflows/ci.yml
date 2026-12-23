@@ -51,7 +51,7 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: rust
-      - uses: actions/setup-python@v5
+      - uses: astral-sh/setup-uv@v7
         with:
           python-version: "3.12"
 
@@ -62,25 +62,44 @@ jobs:
           sudo apt-get install -y libegl1 libxkbcommon0 libgl1 libdbus-1-3 libxcb-cursor0
 
       - name: Install Python dependencies
-        run: |
-          python -m pip install --upgrade pip
-          python -m pip install pybind11 pytest
-          python -m pip install -e python
+        run: uv sync --locked --project python
 
       - name: Build native cores (Unix)
         if: runner.os != 'Windows'
-        run: bash scripts/build.sh Release
+        run: uv run --project python bash scripts/build.sh Release
 
       - name: Build native cores (Windows)
         if: runner.os == 'Windows'
         shell: pwsh
-        run: pwsh scripts/build.ps1 -Config Release
+        run: uv run --project python pwsh scripts/build.ps1 -Config Release
 
       - name: Verify riven native extensions
-        run: python -c "import sys; sys.path.insert(0, 'python'); import riven; print(riven.status())"
+        run: uv run --project python python -c "import riven; print(riven.status())"
 
       - name: Run Python integration tests
         working-directory: python
         env:
           QT_QPA_PLATFORM: offscreen
-        run: python -m pytest tests/ -v
+        run: uv run pytest tests/ -v
+
+  deny:
+    name: Cargo Deny
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: EmbarkStudios/cargo-deny-action@v2
+      - uses: EmbarkStudios/cargo-deny-action@v2
+        with:
+          manifest-path: rust/Cargo.toml
+          arguments: --config deny.toml
+
+  vet:
+    name: Cargo Vet
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: taiki-e/install-action@cargo-vet
+      - run: cargo vet --locked
+      - run: cargo vet --locked
+        working-directory: rust

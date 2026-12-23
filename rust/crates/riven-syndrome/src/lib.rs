@@ -3,6 +3,15 @@
 
 use std::collections::{HashMap, HashSet};
 
+pub mod circuit_noise;
+pub mod fault_prop;
+
+pub use circuit_noise::{CircuitModel, CircuitNoise, ExtractionExperiment};
+pub use fault_prop::{
+    analyze_circuit_faults, circuit_fault_distance_upper_bound, propagate_fault,
+    FaultAnalysisReport, FaultLocation, Pauli, PauliFrame, PropagatedFault,
+};
+
 /// A bipartite view of which data qubits each stabilizer check touches
 /// (a Tanner graph) plus reverse lookup.
 #[derive(Debug, Clone, Default)]

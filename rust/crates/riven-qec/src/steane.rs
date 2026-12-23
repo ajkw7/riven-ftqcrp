@@ -11,10 +11,12 @@
 //! qubits are one row of H, read off its columns' 3-bit values.
 
 use rand::Rng;
-use riven_circuit::{execute_on_tableau, last_outcomes, Circuit, NoiseConfig};
+use riven_circuit::{execute_in_shot, last_outcomes, Circuit, NoiseConfig, ShotState};
 use riven_hardware::DeviceProfile;
 use riven_stabilizer::StabilizerTableau;
 use std::collections::HashMap;
+
+use crate::surface::CheckKind;
 
 const NUM_QUBITS: usize = 13;
 const NUM_DATA: usize = 7;
@@ -62,10 +64,20 @@ fn append_z_check(circuit: &mut Circuit, anc: usize, row: usize) {
     circuit.measure(anc);
 }
 
-pub(crate) fn build_prep_syndrome_circuit() -> Circuit {
+/// Measures the checks whose values are still random in fresh qubits: the X
+/// checks of |0>^7 for `CheckKind::Z`, the Z checks of |+>^7 for `CheckKind::X`.
+pub(crate) fn build_prep_syndrome_circuit(basis: CheckKind) -> Circuit {
     let mut c = Circuit::new(NUM_QUBITS);
+    if basis == CheckKind::X {
+        for q in 0..NUM_DATA {
+            c.h(q);
+        }
+    }
     for row in 0..3 {
-        append_x_check(&mut c, 7 + row, row);
+        match basis {
+            CheckKind::Z => append_x_check(&mut c, 7 + row, row),
+            CheckKind::X => append_z_check(&mut c, 10 + row, row),
+        }
     }
     c
 }
@@ -112,7 +124,10 @@ pub(crate) fn build_full_correction_circuit(
     c
 }
 
-pub(crate) fn build_logical_x_and_noise_circuit(
+/// Optional flip of the logical bit stored in `basis` plus independent
+/// per-data-qubit X and Z error injection at rate `p`.
+pub(crate) fn build_logical_flip_and_noise_circuit(
+    basis: CheckKind,
     logical_bit_in: bool,
     p: f64,
     rng: &mut impl Rng,
@@ -121,7 +136,10 @@ pub(crate) fn build_logical_x_and_noise_circuit(
     let mut c = Circuit::new(NUM_QUBITS);
     if logical_bit_in {
         for q in 0..NUM_DATA {
-            c.x(q);
+            match basis {
+                CheckKind::Z => c.x(q),
+                CheckKind::X => c.z(q),
+            };
         }
     }
     for q in 0..NUM_DATA {
@@ -146,9 +164,13 @@ pub(crate) fn build_syndrome_circuit() -> Circuit {
     c
 }
 
-pub(crate) fn build_readout_circuit() -> Circuit {
+/// Measures every data qubit in `basis`.
+pub(crate) fn build_readout_circuit(basis: CheckKind) -> Circuit {
     let mut c = Circuit::new(NUM_QUBITS);
     for q in 0..NUM_DATA {
+        if basis == CheckKind::X {
+            c.h(q);
+        }
         c.measure(q);
     }
     c
@@ -165,13 +187,30 @@ pub fn run_steane_trial(p: f64, rng: &mut impl Rng) -> SteaneTrialResult {
     run_steane_trial_with_noise(p, &device, &noise, rng)
 }
 
-/// Prepares |0_L> by measuring the X-stabilizers on |0>^7 (already a +1
-/// eigenstate of every Z-stabilizer) and Z-correcting via the Hamming
-/// decode, injects independent per-qubit X and Z noise at rate `p`,
-/// measures both stabilizer types, corrects, then reads out the logical
-/// bit as the transversal Z-basis parity -- each phase a `Circuit` run
-/// through `execute_on_tableau` against the same live tableau.
+/// `run_steane_trial_in_basis` for a Z-basis logical bit. Z errors on the data
+/// do not affect it.
 pub fn run_steane_trial_with_noise(
+    p: f64,
+    device: &DeviceProfile,
+    noise: &NoiseConfig,
+    rng: &mut impl Rng,
+) -> SteaneTrialResult {
+    run_steane_trial_in_basis(CheckKind::Z, p, device, noise, rng)
+}
+
+/// One trial of a logical bit stored in `basis`. For `CheckKind::Z`, prepares
+/// |0_L> by measuring the X-stabilizers on |0>^7 (already a +1 eigenstate of
+/// every Z-stabilizer) and Z-correcting via the Hamming decode; for
+/// `CheckKind::X`, |+_L> from |+>^7 with X and Z swapped. Then injects
+/// independent per-qubit X and Z noise at rate `p`, measures both stabilizer
+/// types, corrects, and reads out the logical bit as the transversal parity in
+/// `basis` -- each phase a `Circuit` run through `execute_in_shot` against the
+/// same live tableau.
+///
+/// A Z-basis bit is flipped only by X errors and an X-basis bit only by Z
+/// errors, so each basis shows one half of the noise.
+pub fn run_steane_trial_in_basis(
+    basis: CheckKind,
     p: f64,
     device: &DeviceProfile,
     noise: &NoiseConfig,
@@ -179,31 +218,40 @@ pub fn run_steane_trial_with_noise(
 ) -> SteaneTrialResult {
     assert!((0.0..=1.0).contains(&p), "p must be in [0,1]");
     let mut t = StabilizerTableau::new(NUM_QUBITS);
+    let mut shot = ShotState::for_trial(NUM_QUBITS, 6);
 
-    let prep_outcomes = last_outcomes(&execute_on_tableau(
-        &build_prep_syndrome_circuit(),
+    let prep_outcomes = last_outcomes(&execute_in_shot(
+        &build_prep_syndrome_circuit(basis).starting_round(0),
         device,
         noise,
+        &mut shot,
         &mut t,
         rng,
     ));
-    let prep_syndrome = read_x_syndrome(&prep_outcomes);
-    execute_on_tableau(
-        &build_z_correction_circuit(decode_hamming(prep_syndrome)),
+    let prep_correction = match basis {
+        CheckKind::Z => build_z_correction_circuit(decode_hamming(read_x_syndrome(&prep_outcomes))),
+        CheckKind::X => {
+            build_full_correction_circuit(decode_hamming(read_z_syndrome(&prep_outcomes)), None)
+        }
+    };
+    execute_in_shot(
+        &prep_correction,
         device,
         noise,
+        &mut shot,
         &mut t,
         rng,
     );
 
     let logical_bit_in = rng.gen_bool(0.5);
-    let noise_circuit = build_logical_x_and_noise_circuit(logical_bit_in, p, rng);
-    execute_on_tableau(&noise_circuit, device, noise, &mut t, rng);
+    let noise_circuit = build_logical_flip_and_noise_circuit(basis, logical_bit_in, p, rng);
+    execute_in_shot(&noise_circuit, device, noise, &mut shot, &mut t, rng);
 
-    let outcomes = last_outcomes(&execute_on_tableau(
-        &build_syndrome_circuit(),
+    let outcomes = last_outcomes(&execute_in_shot(
+        &build_syndrome_circuit().starting_round(1),
         device,
         noise,
+        &mut shot,
         &mut t,
         rng,
     ));
@@ -211,22 +259,25 @@ pub fn run_steane_trial_with_noise(
     let z_syndrome = read_z_syndrome(&outcomes);
     let z_correction = decode_hamming(x_syndrome);
     let x_correction = decode_hamming(z_syndrome);
-    execute_on_tableau(
+    execute_in_shot(
         &build_full_correction_circuit(x_correction, z_correction),
         device,
         noise,
+        &mut shot,
         &mut t,
         rng,
     );
 
-    let readout_outcomes = last_outcomes(&execute_on_tableau(
-        &build_readout_circuit(),
+    let readout_outcomes = last_outcomes(&execute_in_shot(
+        &build_readout_circuit(basis),
         device,
         noise,
+        &mut shot,
         &mut t,
         rng,
     ));
     let logical_bit_out = decode_readout(&readout_outcomes);
+    shot.assert_complete();
 
     SteaneTrialResult {
         logical_bit_in,
@@ -241,6 +292,7 @@ pub fn run_steane_trial_with_noise(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use riven_circuit::execute_on_tableau;
     use rand::rngs::StdRng;
     use rand::SeedableRng;
 
@@ -251,7 +303,7 @@ mod tests {
         let noise = NoiseConfig::default();
         let mut t = StabilizerTableau::new(NUM_QUBITS);
         let prep_outcomes = last_outcomes(&execute_on_tableau(
-            &build_prep_syndrome_circuit(),
+            &build_prep_syndrome_circuit(CheckKind::Z),
             &device,
             &noise,
             &mut t,
@@ -297,7 +349,7 @@ mod tests {
                 let mut rng = StdRng::seed_from_u64(43);
                 let mut t = StabilizerTableau::new(NUM_QUBITS);
                 let prep_outcomes = last_outcomes(&execute_on_tableau(
-                    &build_prep_syndrome_circuit(),
+                    &build_prep_syndrome_circuit(CheckKind::Z),
                     &device,
                     &noise,
                     &mut t,
@@ -340,7 +392,7 @@ mod tests {
                 );
 
                 let readout_outcomes = last_outcomes(&execute_on_tableau(
-                    &build_readout_circuit(),
+                    &build_readout_circuit(CheckKind::Z),
                     &device,
                     &noise,
                     &mut t,
@@ -367,5 +419,55 @@ mod tests {
             empirical < p,
             "expected QEC to suppress errors: empirical={empirical}, physical p={p}"
         );
+    }
+
+    const BASES: [CheckKind; 2] = [CheckKind::Z, CheckKind::X];
+
+    fn failure_rate(basis: CheckKind, p: f64, noise: &NoiseConfig, trials: usize, seed: u64) -> f64 {
+        let device = crate::default_device(NUM_QUBITS);
+        let mut rng = StdRng::seed_from_u64(seed);
+        let failures = (0..trials)
+            .filter(|_| run_steane_trial_in_basis(basis, p, &device, noise, &mut rng).logical_error())
+            .count();
+        failures as f64 / trials as f64
+    }
+
+    #[test]
+    fn no_noise_never_fails_in_the_x_basis() {
+        assert_eq!(failure_rate(CheckKind::X, 0.0, &NoiseConfig::default(), 300, 45), 0.0);
+    }
+
+    #[test]
+    fn both_bases_fail_at_the_exact_rate_under_symmetric_noise() {
+        // Number of error patterns of each weight that end in a logical flip
+        // after Hamming decoding; the same for X errors in the Z basis and Z
+        // errors in the X basis, because both check types use the same matrix.
+        let mut flips = [0u32; NUM_DATA + 1];
+        for pattern in 0..1usize << NUM_DATA {
+            let has = |q: usize| pattern >> q & 1 == 1;
+            let check = |row: usize| CHECKS[row].iter().filter(|&&q| has(q)).count() % 2 == 1;
+            let corrected = decode_hamming((check(0), check(1), check(2))).is_some();
+            let weight = pattern.count_ones() as usize;
+            flips[weight] += u32::from((weight + usize::from(corrected)) % 2 == 1);
+        }
+        assert_eq!(flips, [0, 0, 21, 7, 28, 0, 7, 1]);
+        for p in [0.05_f64, 0.15] {
+            let exact: f64 = (0..=NUM_DATA)
+                .map(|w| f64::from(flips[w]) * p.powi(w as i32) * (1.0 - p).powi((NUM_DATA - w) as i32))
+                .sum();
+            for (i, basis) in BASES.into_iter().enumerate() {
+                let trials = 10_000;
+                let rate = failure_rate(basis, p, &NoiseConfig::default(), trials, 46 + i as u64);
+                let sigma = (exact * (1.0 - exact) / trials as f64).sqrt();
+                assert!((rate - exact).abs() < 5.0 * sigma, "{basis:?} p={p}: {rate}, exact {exact}");
+            }
+        }
+    }
+
+    #[test]
+    fn z_errors_show_up_in_the_x_basis_only() {
+        let z_only = NoiseConfig { coherent_over_rotation_rad: 0.5, ..NoiseConfig::default() };
+        assert_eq!(failure_rate(CheckKind::Z, 0.0, &z_only, 500, 48), 0.0);
+        assert!(failure_rate(CheckKind::X, 0.0, &z_only, 500, 48) > 0.05);
     }
 }

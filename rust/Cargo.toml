@@ -7,6 +7,8 @@ members = [
     "crates/riven-qec",
     "crates/riven-decoders",
     "crates/riven-syndrome",
+    "crates/riven-sim",
+    "crates/riven-logical",
     "crates/riven-experiments",
     "crates/riven-pyo3",
 ]

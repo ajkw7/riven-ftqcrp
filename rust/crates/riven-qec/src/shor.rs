@@ -8,7 +8,7 @@
 //! pairs, phase-flip style). 17 qubits total.
 
 use rand::Rng;
-use riven_circuit::{execute_on_tableau, last_outcomes, Circuit, NoiseConfig};
+use riven_circuit::{execute_in_shot, last_outcomes, Circuit, NoiseConfig, ShotState};
 use riven_decoders::MajorityVoteDecoder3;
 use riven_hardware::DeviceProfile;
 use riven_stabilizer::StabilizerTableau;
@@ -174,7 +174,7 @@ pub fn run_shor_trial(p: f64, rng: &mut impl Rng) -> ShorTrialResult {
 
 /// Runs one full trial: encode, inject noise, inner-correct, outer-correct,
 /// read out -- each phase a `Circuit` scheduled and replayed onto the
-/// tableau via `execute_on_tableau`, so `device`/`noise` (hardware timing,
+/// tableau via `execute_in_shot`, so `device`/`noise` (hardware timing,
 /// crosstalk, leakage, drift, ...) apply throughout.
 pub fn run_shor_trial_with_noise(
     p: f64,
@@ -185,50 +185,57 @@ pub fn run_shor_trial_with_noise(
     assert!((0.0..=1.0).contains(&p), "p must be in [0,1]");
     let logical_bit_in = rng.gen_bool(0.5);
     let mut t = StabilizerTableau::new(NUM_QUBITS);
+    let mut shot = ShotState::for_trial(NUM_QUBITS, 6);
 
     let encode_and_noise = build_encode_and_noise_circuit(logical_bit_in, p, rng);
-    execute_on_tableau(&encode_and_noise, device, noise, &mut t, rng);
+    execute_in_shot(&encode_and_noise, device, noise, &mut shot, &mut t, rng);
 
-    let inner_outcomes = last_outcomes(&execute_on_tableau(
-        &build_inner_syndrome_circuit(),
+    let inner_outcomes = last_outcomes(&execute_in_shot(
+        &build_inner_syndrome_circuit().starting_round(0),
         device,
         noise,
+        &mut shot,
         &mut t,
         rng,
     ));
     let (inner_syndromes, inner_corrections) = decode_inner(&inner_outcomes);
-    execute_on_tableau(
+    execute_in_shot(
         &build_inner_correction_circuit(&inner_corrections),
         device,
         noise,
+        &mut shot,
         &mut t,
         rng,
     );
 
-    let outer_outcomes = last_outcomes(&execute_on_tableau(
+    let outer_outcomes = last_outcomes(&execute_in_shot(
         &build_outer_syndrome_circuit(),
         device,
         noise,
+        &mut shot,
         &mut t,
         rng,
     ));
     let (outer_syndrome, outer_correction) = decode_outer(&outer_outcomes);
-    execute_on_tableau(
+    execute_in_shot(
         &build_outer_correction_circuit(outer_correction),
         device,
         noise,
+        &mut shot,
         &mut t,
         rng,
     );
 
-    let readout_outcomes = last_outcomes(&execute_on_tableau(
+    let readout_outcomes = last_outcomes(&execute_in_shot(
         &build_readout_circuit(),
         device,
         noise,
+        &mut shot,
         &mut t,
         rng,
     ));
     let logical_bit_out = decode_readout(&readout_outcomes);
+    shot.assert_complete();
 
     ShorTrialResult {
         logical_bit_in,

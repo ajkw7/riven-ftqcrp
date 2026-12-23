@@ -5,7 +5,8 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Sequence
 
-from .experiments import GenericThresholdPoint, ThresholdPoint
+from .experiments import GenericThresholdPoint, ThresholdPoint, union_find_note
+from .report import wilson_confidence_interval
 
 
 def plot_threshold_curve(
@@ -14,7 +15,8 @@ def plot_threshold_curve(
     show: bool = False,
 ):
     """Plots empirical (and optional analytic) logical error rate against
-    physical error rate on log-log axes.
+    physical error rate on log-log axes, with 95% Wilson intervals. Rates with
+    no failures do not fit on a log axis, so only their upper bound is drawn.
     """
     from matplotlib.backends.backend_agg import FigureCanvasAgg
     from matplotlib.figure import Figure
@@ -29,7 +31,13 @@ def plot_threshold_curve(
         ax = fig.add_subplot(111)
 
     ps = [p.physical_error_rate for p in points if p.physical_error_rate > 0]
-    empirical_pts = [(p.physical_error_rate, p.logical_error_rate) for p in points if p.physical_error_rate > 0 and p.logical_error_rate > 0]
+    measured = [
+        (p.physical_error_rate, p.logical_error_rate, *wilson_confidence_interval(p.logical_failures, p.trials))
+        for p in points
+        if p.physical_error_rate > 0
+    ]
+    empirical_pts = [m for m in measured if m[1] > 0]
+    upper_bounds = [(p, hi) for p, rate, _, hi in measured if rate == 0 and hi > 0]
     analytic_pts = [
         (p.physical_error_rate, p.analytic_logical_error_rate)
         for p in points
@@ -50,22 +58,39 @@ def plot_threshold_curve(
             label="analytic",
         )
     if empirical_pts:
-        ax.plot(
-            [x for x, _ in empirical_pts],
-            [y for _, y in empirical_pts],
-            "o",
+        ax.errorbar(
+            [x for x, *_ in empirical_pts],
+            [y for _, y, _, _ in empirical_pts],
+            yerr=[
+                [max(y - lo, 0.0) for _, y, lo, _ in empirical_pts],
+                [max(hi - y, 0.0) for _, y, _, hi in empirical_pts],
+            ],
+            fmt="o",
             color="#DD8452",
             markersize=6,
-            label="Monte Carlo",
+            capsize=3,
+            label="Monte Carlo (95% interval)",
+        )
+    if upper_bounds:
+        ax.plot(
+            [x for x, _ in upper_bounds],
+            [hi for _, hi in upper_bounds],
+            "v",
+            color="#DD8452",
+            markerfacecolor="none",
+            label="no failures (95% upper bound)",
         )
     if ps:
         ax.set_xscale("log")
-    if empirical_pts or analytic_pts:
+    if empirical_pts or analytic_pts or upper_bounds:
         ax.set_yscale("log")
     ax.set_xlabel("physical error rate p")
     ax.set_ylabel("logical error rate")
     title = points[0].code if points and hasattr(points[0], "code") else "3-qubit bit-flip repetition code"
     ax.set_title(title)
+    note = union_find_note(points)
+    if note:
+        fig.text(0.01, 0.005, note, fontsize=5)
     ax.legend(fontsize=8)
     ax.grid(True, which="both", alpha=0.2)
     fig.tight_layout()

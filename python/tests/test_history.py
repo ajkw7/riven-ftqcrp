@@ -1,3 +1,4 @@
+import sqlite3
 import threading
 
 import riven
@@ -67,3 +68,24 @@ def test_history_is_thread_safe(tmp_path):
         t.join()
         assert not errors
         assert history.count() == 1
+
+
+def test_older_databases_gain_the_union_find_column(tmp_path):
+    path = tmp_path / "old.db"
+    conn = sqlite3.connect(path)
+    conn.execute(
+        "CREATE TABLE runs (id INTEGER PRIMARY KEY AUTOINCREMENT, recorded_at REAL NOT NULL, code TEXT NOT NULL, "
+        "physical_error_rate REAL NOT NULL, trials INTEGER NOT NULL, logical_failures INTEGER NOT NULL, "
+        "logical_error_rate REAL NOT NULL, analytic_logical_error_rate REAL)"
+    )
+    conn.execute("INSERT INTO runs VALUES (1, 0.0, 'surface_d3_Mwpm', 0.1, 10, 1, 0.1, NULL)")
+    conn.commit()
+    conn.close()
+    config = riven.experiments.ExperimentConfig("surface", [0.1], 50, decoder="belief_propagation")
+    for expected in (2, 3):
+        with ExperimentHistory(path) as history:
+            points = riven.experiments.run_batch([config], history=history)
+            rows = history.query()
+            assert len(rows) == expected
+            assert rows[0]["union_find_trials"] == points[0].union_find_trials
+            assert rows[-1]["union_find_trials"] is None and rows[-1]["logical_failures"] == 1

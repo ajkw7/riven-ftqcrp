@@ -115,6 +115,12 @@ impl Circuit {
         self
     }
 
+    /// This circuit with a [`Instruction::SyndromeRound`] marker in front.
+    pub fn starting_round(mut self, round: usize) -> Self {
+        self.instructions.insert(0, Instruction::SyndromeRound { round });
+        self
+    }
+
     pub fn is_two_qubit(instr: &Instruction) -> bool {
         matches!(instr, Instruction::Gate { qubits, .. } if qubits.len() == 2)
     }

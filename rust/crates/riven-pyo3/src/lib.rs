@@ -2,11 +2,14 @@
 //! decoders, hardware profiles, experiment orchestration) to Python as
 //! `riven_rust`.
 
-use pyo3::exceptions::PyValueError;
+use pyo3::exceptions::{PyRuntimeError, PyValueError};
 use pyo3::prelude::*;
 use rand::rngs::StdRng;
 use rand::SeedableRng;
 use riven_stabilizer::StabilizerTableau;
+
+mod decoding;
+mod logical;
 
 /// One (gate_name, qubits) pair per instruction, for `circuit_diagram`.
 type CircuitInstructions = Vec<(String, Vec<usize>)>;
@@ -32,6 +35,33 @@ fn validate_positive(val: usize, name: &str) -> PyResult<()> {
         return Err(PyValueError::new_err(format!("{name} must be > 0")));
     }
     Ok(())
+}
+
+/// Turns a Rust panic into a `RuntimeError`. PyO3's own `PanicException` is not
+/// an `Exception`, so it would get past handlers such as the GUI bridge's.
+fn no_panic<T>(f: impl FnOnce() -> T) -> PyResult<T> {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)).map_err(|cause| {
+        let message = cause
+            .downcast_ref::<String>()
+            .map(String::as_str)
+            .or_else(|| cause.downcast_ref::<&str>().copied())
+            .unwrap_or("unknown cause");
+        PyRuntimeError::new_err(format!("internal error in riven_rust: {message}"))
+    })
+}
+
+/// The basis a logical bit is stored in: "z" or "x".
+fn parse_basis(basis: &str, code: &str) -> PyResult<riven_qec::CheckKind> {
+    match (basis, code) {
+        ("z", _) => Ok(riven_qec::CheckKind::Z),
+        ("x", "bit_flip" | "steane7" | "surface") => Ok(riven_qec::CheckKind::X),
+        ("x", _) => Err(PyValueError::new_err(format!(
+            "basis 'x' is available for 'bit_flip', 'steane7' and 'surface', not for '{code}'"
+        ))),
+        _ => Err(PyValueError::new_err(format!(
+            "unknown basis '{basis}' (expected 'z' or 'x')"
+        ))),
+    }
 }
 
 fn parse_decoder(s: &str) -> PyResult<riven_qec::DecoderChoice> {
@@ -278,14 +308,16 @@ struct PySweepPoint {
 
 #[pyfunction]
 fn run_bit_flip_threshold_sweep(
+    py: Python<'_>,
     physical_error_rates: Vec<f64>,
     trials_per_point: usize,
     seed: u64,
 ) -> PyResult<Vec<PySweepPoint>> {
     validate_probabilities(&physical_error_rates, "run_bit_flip_threshold_sweep")?;
     validate_positive(trials_per_point, "trials_per_point")?;
+    let points = no_panic(|| py.detach(|| riven_experiments::run_bit_flip_threshold_sweep(&physical_error_rates, trials_per_point, seed)))?;
     Ok(
-        riven_experiments::run_bit_flip_threshold_sweep(&physical_error_rates, trials_per_point, seed)
+        points
             .into_iter()
             .map(|p| PySweepPoint {
                 physical_error_rate: p.physical_error_rate,
@@ -318,6 +350,10 @@ struct PyGenericSweepPoint {
     logical_error_rate: f64,
     #[pyo3(get)]
     analytic_logical_error_rate: Option<f64>,
+    /// Trials in which union-find did some of the decoding asked of
+    /// "belief_propagation"; `None` for other decoders.
+    #[pyo3(get)]
+    union_find_trials: Option<usize>,
 }
 
 impl From<riven_experiments::GenericSweepPoint> for PyGenericSweepPoint {
@@ -329,6 +365,7 @@ impl From<riven_experiments::GenericSweepPoint> for PyGenericSweepPoint {
             logical_failures: p.logical_failures,
             logical_error_rate: p.logical_error_rate,
             analytic_logical_error_rate: p.analytic_logical_error_rate,
+            union_find_trials: p.union_find_trials,
         }
     }
 }
@@ -339,6 +376,7 @@ impl From<riven_experiments::GenericSweepPoint> for PyGenericSweepPoint {
 #[pyfunction]
 #[pyo3(signature = (code, physical_error_rates, trials_per_point, seed, distance=3, decoder="union_find"))]
 fn run_code_sweep(
+    py: Python<'_>,
     code: &str,
     physical_error_rates: Vec<f64>,
     trials_per_point: usize,
@@ -349,17 +387,18 @@ fn run_code_sweep(
     validate_probabilities(&physical_error_rates, "run_code_sweep")?;
     validate_positive(trials_per_point, "trials_per_point")?;
     let kind = parse_code_kind(code, distance, decoder)?;
-    Ok(
+    no_panic(|| py.detach(|| {
         riven_experiments::run_code_sweep(&kind, &physical_error_rates, trials_per_point, seed)
             .into_iter()
             .map(Into::into)
-            .collect(),
-    )
+            .collect()
+    }))
 }
 
 #[pyfunction]
 #[pyo3(signature = (distances, physical_error_rates, trials_per_point, seed, decoder="union_find"))]
 fn run_surface_distance_sweep(
+    py: Python<'_>,
     distances: Vec<usize>,
     physical_error_rates: Vec<f64>,
     trials_per_point: usize,
@@ -376,21 +415,24 @@ fn run_surface_distance_sweep(
         }
     }
     let dec = parse_decoder(decoder)?;
-    Ok(riven_experiments::run_surface_distance_sweep(
-        &distances,
-        &physical_error_rates,
-        trials_per_point,
-        dec,
-        seed,
-    )
-    .into_iter()
-    .map(Into::into)
-    .collect())
+    no_panic(|| py.detach(|| {
+        riven_experiments::run_surface_distance_sweep(
+            &distances,
+            &physical_error_rates,
+            trials_per_point,
+            dec,
+            seed,
+        )
+        .into_iter()
+        .map(Into::into)
+        .collect()
+    }))
 }
 
 #[pyfunction]
 #[pyo3(signature = (distance, rounds, physical_error_rates, trials_per_point, seed, decoder="union_find"))]
 fn run_surface_multiround_sweep(
+    py: Python<'_>,
     distance: usize,
     rounds: usize,
     physical_error_rates: Vec<f64>,
@@ -405,17 +447,19 @@ fn run_surface_multiround_sweep(
     validate_probabilities(&physical_error_rates, "run_surface_multiround_sweep")?;
     validate_positive(trials_per_point, "trials_per_point")?;
     let dec = parse_decoder(decoder)?;
-    Ok(riven_experiments::run_surface_multiround_sweep(
-        distance,
-        dec,
-        rounds,
-        &physical_error_rates,
-        trials_per_point,
-        seed,
-    )
-    .into_iter()
-    .map(Into::into)
-    .collect())
+    no_panic(|| py.detach(|| {
+        riven_experiments::run_surface_multiround_sweep(
+            distance,
+            dec,
+            rounds,
+            &physical_error_rates,
+            trials_per_point,
+            seed,
+        )
+        .into_iter()
+        .map(Into::into)
+        .collect()
+    }))
 }
 
 #[pyclass(name = "SurfaceTrialResult", skip_from_py_object)]
@@ -449,6 +493,9 @@ struct PySurfaceTrialResult {
     x_matched_pairs: Vec<(usize, Option<usize>)>,
     #[pyo3(get)]
     z_matched_pairs: Vec<(usize, Option<usize>)>,
+    /// "belief_propagation" was asked for, but union-find did some of the decoding.
+    #[pyo3(get)]
+    union_find_fallback: bool,
 }
 
 impl From<riven_qec::SurfaceTrialResult> for PySurfaceTrialResult {
@@ -466,6 +513,7 @@ impl From<riven_qec::SurfaceTrialResult> for PySurfaceTrialResult {
             z_defect_history: r.z_defect_history,
             x_matched_pairs: r.x_matched_pairs,
             z_matched_pairs: r.z_matched_pairs,
+            union_find_fallback: r.union_find_fallback,
         }
     }
 }
@@ -543,7 +591,7 @@ impl PySurfaceLattice {
         validate_probability(p, "run_trial")?;
         let dec = parse_decoder(decoder)?;
         let mut rng = StdRng::seed_from_u64(seed);
-        Ok(riven_qec::run_surface_code_trial(&self.ctx, p, dec, &mut rng).into())
+        no_panic(|| riven_qec::run_surface_code_trial(&self.ctx, p, dec, &mut rng).into())
     }
 
     #[pyo3(signature = (p, seed, rounds, decoder="union_find"))]
@@ -558,10 +606,10 @@ impl PySurfaceLattice {
         validate_positive(rounds, "rounds")?;
         let dec = parse_decoder(decoder)?;
         let mut rng = StdRng::seed_from_u64(seed);
-        Ok(
+        no_panic(|| {
             riven_qec::run_surface_code_trial_multiround(&self.ctx, p, dec, rounds, &mut rng)
-                .into(),
-        )
+                .into()
+        })
     }
 }
 
@@ -652,6 +700,10 @@ impl PyNoiseConfig {
         crosstalk_strength_rad=0.0,
         pulse_jitter_scale=0.0,
         cosmic_ray_rate_per_shot=0.0,
+        gate_fidelity_errors=false,
+        readout_errors=false,
+        reset_errors=false,
+        thermal_excitation=false,
     ))]
     #[allow(clippy::too_many_arguments)]
     fn new(
@@ -664,8 +716,28 @@ impl PyNoiseConfig {
         crosstalk_strength_rad: f64,
         pulse_jitter_scale: f64,
         cosmic_ray_rate_per_shot: f64,
-    ) -> Self {
-        Self {
+        gate_fidelity_errors: bool,
+        readout_errors: bool,
+        reset_errors: bool,
+        thermal_excitation: bool,
+    ) -> PyResult<Self> {
+        validate_probability(leakage_prob_per_gate, "leakage_prob_per_gate")?;
+        validate_probability(leakage_reset_prob_per_round, "leakage_reset_prob_per_round")?;
+        validate_probability(cosmic_ray_rate_per_shot, "cosmic_ray_rate_per_shot")?;
+        for (_, p) in &correlated_error_groups {
+            validate_probability(*p, "correlated_error_groups")?;
+        }
+        for (value, name) in [
+            (drift_sigma_per_us, "drift_sigma_per_us"),
+            (pulse_jitter_scale, "pulse_jitter_scale"),
+            (coherent_over_rotation_rad.abs(), "coherent_over_rotation_rad"),
+            (crosstalk_strength_rad.abs(), "crosstalk_strength_rad"),
+        ] {
+            if !(value >= 0.0 && value.is_finite()) {
+                return Err(PyValueError::new_err(format!("{name} is out of range")));
+            }
+        }
+        Ok(Self {
             inner: riven_circuit::NoiseConfig {
                 idle_decay,
                 coherent_over_rotation_rad,
@@ -684,8 +756,17 @@ impl PyNoiseConfig {
                 crosstalk_strength_rad,
                 pulse_jitter_scale,
                 cosmic_ray_rate_per_shot,
+                gate_fidelity_errors,
+                readout_errors,
+                reset_errors,
+                thermal_excitation,
             },
-        }
+        })
+    }
+
+    /// True when every noise channel is off.
+    fn is_noop(&self) -> bool {
+        self.inner.is_noop()
     }
 
     #[getter]
@@ -721,6 +802,22 @@ impl PyNoiseConfig {
         self.inner.cosmic_ray_rate_per_shot
     }
     #[getter]
+    fn gate_fidelity_errors(&self) -> bool {
+        self.inner.gate_fidelity_errors
+    }
+    #[getter]
+    fn readout_errors(&self) -> bool {
+        self.inner.readout_errors
+    }
+    #[getter]
+    fn reset_errors(&self) -> bool {
+        self.inner.reset_errors
+    }
+    #[getter]
+    fn thermal_excitation(&self) -> bool {
+        self.inner.thermal_excitation
+    }
+    #[getter]
     fn correlated_error_groups(&self) -> Vec<(Vec<usize>, f64)> {
         self.inner
             .correlated_error_groups
@@ -730,14 +827,80 @@ impl PyNoiseConfig {
     }
 }
 
+/// Checks that `device` and the correlated groups of `noise` fit a trial on `needed` qubits.
+fn validate_hardware(
+    device: &riven_hardware::DeviceProfile,
+    noise: &riven_circuit::NoiseConfig,
+    needed: usize,
+    code: &str,
+) -> PyResult<()> {
+    if device.num_qubits < needed {
+        return Err(PyValueError::new_err(format!("device has {} qubits, {code} needs {needed}", device.num_qubits)));
+    }
+    let mut group_qubits = noise.correlated_error_groups.iter().flat_map(|g| &g.qubits);
+    if let Some(q) = group_qubits.find(|&&q| q >= needed) {
+        return Err(PyValueError::new_err(format!(
+            "correlated error group uses qubit {q}, but {code} has only {needed} qubits"
+        )));
+    }
+    Ok(())
+}
+
+/// Multi-round surface-code sweep with hardware noise. Other arguments as in `run_code_sweep_with_noise`.
+#[pyfunction]
+#[pyo3(signature = (distance, rounds, physical_error_rates, trials_per_point, seed, device, noise, decoder="union_find", basis="z"))]
+#[allow(clippy::too_many_arguments)]
+fn run_surface_multiround_sweep_with_noise(
+    py: Python<'_>,
+    distance: usize,
+    rounds: usize,
+    physical_error_rates: Vec<f64>,
+    trials_per_point: usize,
+    seed: u64,
+    device: PyRef<'_, PyDeviceProfile>,
+    noise: PyRef<'_, PyNoiseConfig>,
+    decoder: &str,
+    basis: &str,
+) -> PyResult<Vec<PyGenericSweepPoint>> {
+    if distance < 2 {
+        return Err(PyValueError::new_err("surface code distance must be >= 2"));
+    }
+    validate_positive(rounds, "rounds")?;
+    validate_probabilities(&physical_error_rates, "run_surface_multiround_sweep_with_noise")?;
+    validate_positive(trials_per_point, "trials_per_point")?;
+    let decoder = parse_decoder(decoder)?;
+    let basis = parse_basis(basis, "surface")?;
+    let (device, noise) = (&device.inner, &noise.inner);
+    validate_hardware(device, noise, distance.saturating_mul(distance).saturating_mul(2) - 1, "surface")?;
+    let points = no_panic(|| {
+        py.detach(|| {
+            riven_experiments::run_surface_multiround_sweep_in_basis(
+                distance,
+                basis,
+                decoder,
+                rounds,
+                &physical_error_rates,
+                trials_per_point,
+                seed,
+                device,
+                noise,
+            )
+        })
+    })?;
+    Ok(points.into_iter().map(Into::into).collect())
+}
+
 /// `code` is one of "bit_flip", "phase_flip", "shor9", "steane7", "surface"
 /// (the latter using `distance`/`decoder`); `decoder` is "mwpm",
 /// "union_find", or "belief_propagation". `device` must have at least as many qubits as the code
-/// needs (5 / 5 / 17 / 13 / `2*distance^2 - 1`).
+/// needs (5 / 5 / 17 / 13 / `2*distance^2 - 1`). `basis` is the basis the logical
+/// bit is stored in; "x", for "bit_flip", "steane7" and "surface" only, shows Z errors,
+/// which do not affect "z" trials of those codes.
 #[pyfunction]
-#[pyo3(signature = (code, physical_error_rates, trials_per_point, seed, device, noise, distance=3, decoder="union_find"))]
+#[pyo3(signature = (code, physical_error_rates, trials_per_point, seed, device, noise, distance=3, decoder="union_find", basis="z"))]
 #[allow(clippy::too_many_arguments)]
 fn run_code_sweep_with_noise(
+    py: Python<'_>,
     code: &str,
     physical_error_rates: Vec<f64>,
     trials_per_point: usize,
@@ -746,10 +909,12 @@ fn run_code_sweep_with_noise(
     noise: PyRef<'_, PyNoiseConfig>,
     distance: usize,
     decoder: &str,
+    basis: &str,
 ) -> PyResult<Vec<PyGenericSweepPoint>> {
     validate_probabilities(&physical_error_rates, "run_code_sweep_with_noise")?;
     validate_positive(trials_per_point, "trials_per_point")?;
     let kind = parse_code_kind(code, distance, decoder)?;
+    let basis = parse_basis(basis, code)?;
     let needed = match &kind {
         riven_experiments::CodeKind::BitFlipRepetition
         | riven_experiments::CodeKind::PhaseFlipRepetition => 5,
@@ -757,23 +922,22 @@ fn run_code_sweep_with_noise(
         riven_experiments::CodeKind::Steane7 => 13,
         riven_experiments::CodeKind::Surface { distance, .. } => 2 * distance * distance - 1,
     };
-    if device.inner.num_qubits < needed {
-        return Err(PyValueError::new_err(format!(
-            "device has {} qubits, {} needs {needed}",
-            device.inner.num_qubits, code
-        )));
-    }
-    Ok(riven_experiments::run_code_sweep_with_noise(
-        &kind,
-        &physical_error_rates,
-        trials_per_point,
-        seed,
-        &device.inner,
-        &noise.inner,
-    )
-    .into_iter()
-    .map(Into::into)
-    .collect())
+    let (device, noise) = (&device.inner, &noise.inner);
+    validate_hardware(device, noise, needed, code)?;
+    no_panic(|| py.detach(|| {
+        riven_experiments::run_code_sweep_in_basis(
+            &kind,
+            basis,
+            &physical_error_rates,
+            trials_per_point,
+            seed,
+            device,
+            noise,
+        )
+        .into_iter()
+        .map(Into::into)
+        .collect()
+    }))
 }
 
 /// Fixed deterministic circuit spanning every phase of `code`'s trial
@@ -871,6 +1035,7 @@ fn riven_rust(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(run_code_sweep_with_noise, m)?)?;
     m.add_function(wrap_pyfunction!(run_surface_distance_sweep, m)?)?;
     m.add_function(wrap_pyfunction!(run_surface_multiround_sweep, m)?)?;
+    m.add_function(wrap_pyfunction!(run_surface_multiround_sweep_with_noise, m)?)?;
     m.add_function(wrap_pyfunction!(circuit_diagram, m)?)?;
     m.add_function(wrap_pyfunction!(analytic_logical_error_rate, m)?)?;
     m.add_function(wrap_pyfunction!(superconducting_transmon, m)?)?;
@@ -878,5 +1043,6 @@ fn riven_rust(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(neutral_atom, m)?)?;
     m.add_function(wrap_pyfunction!(spin_qubit, m)?)?;
     m.add_function(wrap_pyfunction!(photonic_device, m)?)?;
-    Ok(())
+    decoding::register(m)?;
+    logical::register(m)
 }

@@ -20,9 +20,24 @@ CREATE TABLE IF NOT EXISTS runs (
     trials INTEGER NOT NULL,
     logical_failures INTEGER NOT NULL,
     logical_error_rate REAL NOT NULL,
-    analytic_logical_error_rate REAL
+    analytic_logical_error_rate REAL,
+    union_find_trials INTEGER
 )
 """
+
+
+def _add_union_find_column(conn: sqlite3.Connection) -> None:
+    """Databases from before the column get it; their rows keep NULL there."""
+
+    def missing() -> bool:
+        return "union_find_trials" not in [row[1] for row in conn.execute("PRAGMA table_info(runs)")]
+
+    if missing():
+        try:
+            conn.execute("ALTER TABLE runs ADD COLUMN union_find_trials INTEGER")
+        except sqlite3.OperationalError:
+            if missing():  # otherwise another process has just added it
+                raise
 
 
 class ExperimentHistory:
@@ -33,6 +48,7 @@ class ExperimentHistory:
         self._closed = False
         self._conn = sqlite3.connect(self.db_path, check_same_thread=False)
         self._conn.execute(_SCHEMA)
+        _add_union_find_column(self._conn)
         self._conn.commit()
 
     def __enter__(self) -> ExperimentHistory:
@@ -57,13 +73,14 @@ class ExperimentHistory:
                     d["logical_failures"],
                     d["logical_error_rate"],
                     d.get("analytic_logical_error_rate"),
+                    d.get("union_find_trials"),
                 )
             )
         with self._lock:
             self._conn.executemany(
                 "INSERT INTO runs (recorded_at, code, physical_error_rate, trials, "
-                "logical_failures, logical_error_rate, analytic_logical_error_rate) "
-                "VALUES (?, ?, ?, ?, ?, ?, ?)",
+                "logical_failures, logical_error_rate, analytic_logical_error_rate, union_find_trials) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
                 rows,
             )
             self._conn.commit()

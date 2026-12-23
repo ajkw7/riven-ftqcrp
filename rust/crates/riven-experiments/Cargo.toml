@@ -6,11 +6,16 @@ license.workspace = true
 
 [dependencies]
 riven-qec = { path = "../riven-qec" }
+riven-decoders = { path = "../riven-decoders" }
 riven-circuit = { path = "../riven-circuit" }
 riven-hardware = { path = "../riven-hardware" }
+riven-syndrome = { path = "../riven-syndrome" }
 rand = "0.8"
 rayon = "1.10"
 serde = { version = "1", features = ["derive"] }
+
+[dev-dependencies]
+riven-logical = { path = "../riven-logical" }
 
 [lib]
 name = "riven_experiments"

@@ -138,6 +138,9 @@ pub struct Series {
     pub color: Color,
     pub style: SeriesStyle,
     pub points: Vec<(f64, f64)>,
+    /// Vertical error bars `(x, low, high)`. A `low` of zero reaches down to
+    /// the axis; without a point (rate zero) the bar marks an upper bound.
+    pub intervals: Vec<(f64, f64, f64)>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -152,7 +155,13 @@ impl LogPlot {
     fn positive_points(&self) -> impl Iterator<Item = (f64, f64)> + '_ {
         self.series
             .iter()
-            .flat_map(|s| s.points.iter().copied())
+            .flat_map(|s| {
+                let ends = s
+                    .intervals
+                    .iter()
+                    .flat_map(|&(x, low, high)| [(x, low), (x, high)]);
+                s.points.iter().copied().chain(ends)
+            })
             .filter(|(x, y)| x.is_finite() && y.is_finite() && *x > 0.0 && *y > 0.0)
     }
 }
@@ -266,6 +275,27 @@ impl<Message> canvas::Program<Message> for LogPlot {
         );
 
         for series in &self.series {
+            for &(x, low, high) in &series.intervals {
+                if !(x > 0.0 && high > 0.0) {
+                    continue;
+                }
+                let top = to_screen(x, high);
+                let bottom = if low > 0.0 {
+                    to_screen(x, low)
+                } else {
+                    Point::new(top.x, area.y + area.height)
+                };
+                line(&mut frame, top, bottom, series.color, 1.5);
+                for end in [top, bottom] {
+                    line(
+                        &mut frame,
+                        Point::new(end.x - 4.0, end.y),
+                        Point::new(end.x + 4.0, end.y),
+                        series.color,
+                        1.5,
+                    );
+                }
+            }
             let pts: Vec<Point> = series
                 .points
                 .iter()
@@ -345,6 +375,8 @@ pub struct BarChart {
     pub y_label: String,
     pub color: Option<Color>,
     pub bars: Vec<(String, f64)>,
+    /// Error bars `(low, high)`, one per bar; empty for none.
+    pub intervals: Vec<Option<(f64, f64)>>,
 }
 
 impl<Message> canvas::Program<Message> for BarChart {
@@ -379,7 +411,9 @@ impl<Message> canvas::Program<Message> for BarChart {
         let max = self
             .bars
             .iter()
-            .map(|(_, v)| if v.is_finite() { v.max(0.0) } else { 0.0 })
+            .map(|(_, v)| *v)
+            .chain(self.intervals.iter().flatten().map(|(_, high)| *high))
+            .map(|v| if v.is_finite() { v.max(0.0) } else { 0.0 })
             .fold(0.0_f64, f64::max)
             .max(1e-12);
         for i in 0..=4 {
@@ -414,6 +448,26 @@ impl<Message> canvas::Program<Message> for BarChart {
                 ),
                 self.color.unwrap_or(BLUE),
             );
+            if let Some(&Some((low, high))) = self.intervals.get(i) {
+                let y = |v: f64| area.y + area.height * (1.0 - (v / max) as f32);
+                let center = x + slot * 0.35;
+                line(
+                    &mut frame,
+                    Point::new(center, y(low)),
+                    Point::new(center, y(high)),
+                    text_color,
+                    1.5,
+                );
+                for end in [low, high] {
+                    line(
+                        &mut frame,
+                        Point::new(center - 5.0, y(end)),
+                        Point::new(center + 5.0, y(end)),
+                        text_color,
+                        1.5,
+                    );
+                }
+            }
             label(
                 &mut frame,
                 name,
@@ -469,7 +523,7 @@ pub struct LatticeGeometry {
 pub type MatchedPairs<'a> = &'a [(i64, Option<i64>)];
 
 /// One placed circuit instruction: (column, gate label, qubits).
-pub type PlacedGate<'a> = (usize, &'a str, &'a [usize]);
+pub type PlacedGate<'a> = (usize, &'a str, &'a [usize], usize);
 
 #[derive(Debug, Clone)]
 pub struct LatticeView<'a> {
@@ -822,7 +876,7 @@ impl CircuitDiagram {
     pub fn layout(&self) -> (Vec<PlacedGate<'_>>, usize) {
         let mut column = vec![0usize; self.num_qubits];
         let mut placed = Vec::new();
-        for (name, qubits) in &self.instructions {
+        for (index, (name, qubits)) in self.instructions.iter().enumerate() {
             let (Some(&lo), Some(&hi)) = (qubits.iter().min(), qubits.iter().max()) else {
                 continue;
             };
@@ -831,18 +885,178 @@ impl CircuitDiagram {
             }
             let col = column[lo..=hi].iter().copied().max().unwrap_or(0) + 1;
             column[lo..=hi].iter_mut().for_each(|c| *c = col);
-            placed.push((col, name.as_str(), qubits.as_slice()));
+            placed.push((col, name.as_str(), qubits.as_slice(), index));
         }
         (placed, column.into_iter().max().unwrap_or(0) + 1)
     }
+
+    /// Adds a gate at a clicked column: before the first gate at or right of it
+    /// on any of the same wires, otherwise at the end.
+    pub fn insert(&mut self, name: &str, qubits: Vec<usize>, column: usize) {
+        let at = self
+            .layout()
+            .0
+            .iter()
+            .find(|(col, _, on, _)| *col >= column && on.iter().any(|q| qubits.contains(q)))
+            .map_or(self.instructions.len(), |g| g.3);
+        self.instructions.insert(at, (name.to_string(), qubits));
+    }
+
+    /// Adds a wire at the bottom.
+    pub fn add_qubit(&mut self) {
+        self.num_qubits += 1;
+    }
+
+    /// Removes the bottom wire and every gate on it.
+    pub fn remove_qubit(&mut self) {
+        if self.num_qubits > 1 {
+            self.num_qubits -= 1;
+            let n = self.num_qubits;
+            self.instructions.retain(|(_, on)| on.iter().all(|&q| q < n));
+        }
+    }
 }
 
-impl<Message> canvas::Program<Message> for CircuitDiagram {
-    type State = ();
+/// One playback frame: the register after an instruction (frame 0 is the start).
+#[derive(Debug, Clone, Deserialize)]
+pub struct TraceStep {
+    pub bloch: Vec<[f32; 3]>,
+    pub outcome: Option<u8>,
+}
+
+/// Where the user clicked: a wire, a layout column, and the gate drawn there.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CircuitClick {
+    pub qubit: usize,
+    pub column: usize,
+    pub gate: Option<usize>,
+}
+
+/// A circuit that can be clicked on and played back.
+pub struct CircuitView<'a, Message> {
+    pub diagram: &'a CircuitDiagram,
+    pub steps: &'a [TraceStep],
+    /// Playback position: `2.5` is halfway through the third instruction.
+    pub position: f32,
+    /// First qubit of a two-qubit gate waiting for its second.
+    pub pending: Option<usize>,
+    pub on_click: fn(CircuitClick) -> Message,
+}
+
+/// Shared by drawing and hit-testing so clicks always land on what is shown.
+struct CircuitGrid {
+    columns: usize,
+    col_w: f32,
+    row_h: f32,
+}
+
+impl CircuitGrid {
+    const LEFT: f32 = 44.0;
+    const TOP: f32 = 36.0;
+    /// Room for the state dials at the end of the wires.
+    const RIGHT: f32 = 90.0;
+
+    fn new(num_qubits: usize, columns: usize, bounds: Size) -> Self {
+        Self {
+            columns,
+            col_w: ((bounds.width - Self::LEFT - Self::RIGHT) / (columns as f32 + 1.0))
+                .clamp(14.0, 60.0),
+            row_h: ((bounds.height - Self::TOP - 16.0) / num_qubits.max(1) as f32)
+                .clamp(10.0, 44.0),
+        }
+    }
+
+    fn at(&self, col: usize, q: usize) -> Point {
+        Point::new(
+            Self::LEFT + col as f32 * self.col_w,
+            Self::TOP + q as f32 * self.row_h + self.row_h / 2.0,
+        )
+    }
+
+    fn radius(&self) -> f32 {
+        (self.col_w.min(self.row_h) * 0.42).max(5.0)
+    }
+
+    /// Nearest `(column, qubit)`; column 0 is left of the first gate.
+    fn locate(&self, p: Point, num_qubits: usize) -> Option<(usize, usize)> {
+        let q = ((p.y - Self::TOP) / self.row_h).floor();
+        let col = ((p.x - Self::LEFT) / self.col_w).round();
+        let on_wires = q >= 0.0 && (q as usize) < num_qubits;
+        (on_wires && col >= 0.0).then(|| ((col as usize).clamp(1, self.columns.max(1)), q as usize))
+    }
+}
+
+impl<Message> CircuitView<'_, Message> {
+    fn click_at(&self, p: Point, size: Size) -> Option<CircuitClick> {
+        let (placed, columns) = self.diagram.layout();
+        let grid = CircuitGrid::new(self.diagram.num_qubits, columns, size);
+        let (column, qubit) = grid.locate(p, self.diagram.num_qubits)?;
+        let gate = placed
+            .iter()
+            .find(|g| g.0 == column && g.2.contains(&qubit))
+            .map(|g| g.3);
+        Some(CircuitClick {
+            qubit,
+            column,
+            gate,
+        })
+    }
+
+    /// Each qubit's Bloch vector at the playback position.
+    fn bloch(&self, q: usize) -> Option<[f32; 3]> {
+        let last = self.steps.len().checked_sub(1)?;
+        let at = self.position.clamp(0.0, last as f32);
+        let (i, t) = (at.floor() as usize, at.fract());
+        let a = self.steps[i].bloch.get(q)?;
+        let b = self.steps[(i + 1).min(last)].bloch.get(q)?;
+        Some(std::array::from_fn(|k| a[k] + (b[k] - a[k]) * t))
+    }
+}
+
+impl<Message> canvas::Program<Message> for CircuitView<'_, Message> {
+    type State = Option<Point>;
+
+    fn update(
+        &self,
+        hover: &mut Option<Point>,
+        event: &canvas::Event,
+        bounds: Rectangle,
+        cursor: mouse::Cursor,
+    ) -> Option<canvas::Action<Message>> {
+        match event {
+            canvas::Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)) => {
+                let click = self.click_at(cursor.position_in(bounds)?, bounds.size())?;
+                Some(canvas::Action::publish((self.on_click)(click)).and_capture())
+            }
+            canvas::Event::Mouse(mouse::Event::CursorMoved { .. } | mouse::Event::CursorLeft) => {
+                let now = cursor.position_in(bounds);
+                let changed = *hover != now;
+                *hover = now;
+                changed.then(canvas::Action::request_redraw)
+            }
+            _ => None,
+        }
+    }
+
+    fn mouse_interaction(
+        &self,
+        _hover: &Option<Point>,
+        bounds: Rectangle,
+        cursor: mouse::Cursor,
+    ) -> mouse::Interaction {
+        let over = cursor
+            .position_in(bounds)
+            .and_then(|p| self.click_at(p, bounds.size()));
+        if over.is_some() {
+            mouse::Interaction::Pointer
+        } else {
+            mouse::Interaction::default()
+        }
+    }
 
     fn draw(
         &self,
-        _state: &(),
+        hover: &Option<Point>,
         renderer: &Renderer,
         theme: &Theme,
         bounds: Rectangle,
@@ -850,75 +1064,142 @@ impl<Message> canvas::Program<Message> for CircuitDiagram {
     ) -> Vec<Geometry> {
         let mut frame = Frame::new(renderer, bounds.size());
         let text_color = fg(theme);
-        let (placed, max_col) = self.layout();
-        let left = 44.0;
-        let top = 36.0;
-        let col_w = ((bounds.width - left - 20.0) / (max_col as f32 + 1.0)).clamp(14.0, 60.0);
-        let row_h =
-            ((bounds.height - top - 16.0) / self.num_qubits.max(1) as f32).clamp(10.0, 44.0);
-        let at = |col: usize, q: usize| {
-            Point::new(
-                left + col as f32 * col_w,
-                top + q as f32 * row_h + row_h / 2.0,
-            )
-        };
-        for q in 0..self.num_qubits {
+        let n = self.diagram.num_qubits;
+        let (placed, max_col) = self.diagram.layout();
+        let grid = CircuitGrid::new(n, max_col, bounds.size());
+        let r = grid.radius();
+        // The instruction being played, and everything before it.
+        let playing = !self.steps.is_empty() && self.position > 0.0;
+        let current = (self.position.ceil() as usize).checked_sub(1);
+
+        if let Some(col) = current.filter(|_| playing).and_then(|c| {
+            placed.iter().find(|g| g.3 == c).map(|g| g.0)
+        }) {
+            let top = grid.at(col, 0);
+            frame.fill_rectangle(
+                Point::new(top.x - grid.col_w / 2.0, CircuitGrid::TOP),
+                Size::new(grid.col_w, grid.row_h * n as f32),
+                faded(ORANGE, 0.18),
+            );
+        }
+        for q in 0..n {
             line(
                 &mut frame,
-                at(0, q),
-                at(max_col, q),
+                grid.at(0, q),
+                grid.at(max_col, q),
                 faded(text_color, 0.3),
                 0.8,
             );
             label(
                 &mut frame,
                 format!("q{q}"),
-                Point::new(left - 8.0, at(0, q).y),
+                Point::new(CircuitGrid::LEFT - 8.0, grid.at(0, q).y),
                 11.0,
-                text_color,
+                if self.pending == Some(q) {
+                    ORANGE
+                } else {
+                    text_color
+                },
                 Horizontal::Right,
                 Vertical::Center,
             );
         }
-        let r = (col_w.min(row_h) * 0.42).max(5.0);
-        for (col, name, qubits) in placed {
+        for (col, name, qubits, index) in placed {
             let lo = *qubits.iter().min().unwrap_or(&0);
             let hi = *qubits.iter().max().unwrap_or(&0);
+            let color = if playing && current == Some(index) {
+                ORANGE
+            } else if playing && current.is_some_and(|c| index < c) {
+                faded(text_color, 0.45)
+            } else {
+                text_color
+            };
             if qubits.len() > 1 {
                 line(
                     &mut frame,
-                    at(col, lo),
-                    at(col, hi),
-                    faded(text_color, 0.6),
+                    grid.at(col, lo),
+                    grid.at(col, hi),
+                    faded(color, 0.6),
                     1.2,
                 );
             }
             for &q in qubits {
-                let c = at(col, q);
+                let c = grid.at(col, q);
                 frame.fill(&Path::circle(c, r), theme.palette().background);
                 frame.stroke(
                     &Path::circle(c, r),
-                    Stroke::default().with_color(text_color).with_width(1.2),
+                    Stroke::default().with_color(color).with_width(1.2),
                 );
                 // Long labels ("measure") are cut to fit inside the circle.
-                let short: String = name.chars().take(4).collect();
+                let outcome = (name == "measure" && playing && current.is_some_and(|c| index <= c))
+                    .then(|| self.steps.get(index + 1).and_then(|s| s.outcome))
+                    .flatten();
+                let short = match outcome {
+                    Some(bit) => bit.to_string(),
+                    None => name.chars().take(4).collect(),
+                };
                 label(
                     &mut frame,
                     short,
                     c,
                     (r * 0.75).clamp(7.0, 12.0),
-                    text_color,
+                    color,
                     Horizontal::Center,
                     Vertical::Center,
                 );
             }
         }
+
+        // State at the end of each wire: the arrow is the Bloch vector seen from
+        // the side (up = |0>, right = |+>) and shrinks as the qubit gets entangled.
+        for q in 0..n {
+            let Some([x, _, z]) = self.bloch(q) else {
+                break;
+            };
+            let radius = (grid.row_h * 0.42).clamp(4.0, 16.0);
+            let c = Point::new(
+                grid.at(max_col, q).x + radius + 10.0,
+                grid.at(0, q).y,
+            );
+            frame.stroke(
+                &Path::circle(c, radius),
+                Stroke::default()
+                    .with_color(faded(text_color, 0.5))
+                    .with_width(1.0),
+            );
+            line(
+                &mut frame,
+                c,
+                Point::new(c.x + x * radius, c.y - z * radius),
+                BLUE,
+                2.0,
+            );
+            frame.fill(&Path::circle(c, 1.5), BLUE);
+            label(
+                &mut frame,
+                format!("P(1)={:.2}", (1.0 - z) / 2.0),
+                Point::new(c.x + radius + 4.0, c.y),
+                (grid.row_h * 0.5).clamp(6.0, 11.0),
+                text_color,
+                Horizontal::Left,
+                Vertical::Center,
+            );
+        }
+
+        if let Some((col, q)) = hover.and_then(|p| grid.locate(p, n)) {
+            frame.stroke(
+                &Path::circle(grid.at(col, q), r + 2.0),
+                Stroke::default()
+                    .with_color(faded(BLUE, 0.8))
+                    .with_width(1.5),
+            );
+        }
         label(
             &mut frame,
             format!(
-                "{} representative circuit ({} instructions)",
-                self.code,
-                self.instructions.len()
+                "{} ({} instructions)",
+                self.diagram.code,
+                self.diagram.instructions.len()
             ),
             Point::new(bounds.width / 2.0, 8.0),
             14.0,
@@ -946,6 +1227,21 @@ mod tests {
     }
 
     #[test]
+    fn plot_range_covers_intervals_of_points_without_failures() {
+        let plot = LogPlot {
+            series: vec![Series {
+                label: String::new(),
+                color: RED,
+                style: SeriesStyle::Markers,
+                points: vec![(0.01, 0.0)],
+                intervals: vec![(0.01, 0.0, 0.0004)],
+            }],
+            ..LogPlot::default()
+        };
+        assert_eq!(plot.positive_points().collect::<Vec<_>>(), [(0.01, 0.0004)]);
+    }
+
+    #[test]
     fn circuit_layout_stacks_overlapping_instructions() {
         let diagram = CircuitDiagram {
             code: "bit_flip".into(),
@@ -964,6 +1260,71 @@ mod tests {
             vec![1, 2, 3]
         );
         assert_eq!(max_col, 4);
+    }
+
+    fn bell() -> CircuitDiagram {
+        CircuitDiagram {
+            code: "test".into(),
+            num_qubits: 2,
+            instructions: vec![("h".into(), vec![0]), ("cnot".into(), vec![0, 1])],
+        }
+    }
+
+    #[test]
+    fn inserting_respects_the_clicked_wire_and_column() {
+        let names = |d: &CircuitDiagram| -> Vec<String> {
+            d.instructions.iter().map(|i| i.0.clone()).collect()
+        };
+        let mut d = bell();
+        d.insert("x", vec![1], 1); // the CNOT is the first gate on wire 1
+        assert_eq!(names(&d), ["h", "x", "cnot"]);
+        d.insert("t", vec![0], 1);
+        assert_eq!(names(&d), ["t", "h", "x", "cnot"]);
+        d.insert("measure", vec![0], 9);
+        assert_eq!(names(&d), ["t", "h", "x", "cnot", "measure"]);
+        d.remove_qubit();
+        assert_eq!(names(&d), ["t", "h", "measure"]);
+        d.remove_qubit();
+        assert_eq!(d.num_qubits, 1);
+    }
+
+    #[test]
+    fn clicks_find_the_gate_that_is_drawn_there() {
+        let d = bell();
+        let size = Size::new(600.0, 300.0);
+        let view = CircuitView {
+            diagram: &d,
+            steps: &[],
+            position: 0.0,
+            pending: None,
+            on_click: |c| c,
+        };
+        let grid = CircuitGrid::new(2, d.layout().1, size);
+        let hit = |col, q| view.click_at(grid.at(col, q), size).unwrap().gate;
+        assert_eq!((hit(1, 0), hit(1, 1), hit(2, 1)), (Some(0), None, Some(1)));
+        assert_eq!(view.click_at(Point::new(200.0, 5.0), size), None);
+    }
+
+    #[test]
+    fn playback_interpolates_between_steps() {
+        let d = bell();
+        let step = |z| TraceStep {
+            bloch: vec![[0.0, 0.0, z]; 2],
+            outcome: None,
+        };
+        let steps = [step(1.0), step(0.0), step(-1.0)];
+        let at = |position| {
+            CircuitView {
+                diagram: &d,
+                steps: &steps,
+                position,
+                pending: None,
+                on_click: |c| c,
+            }
+            .bloch(1)
+            .unwrap()[2]
+        };
+        assert_eq!((at(0.0), at(0.5), at(1.5), at(7.0)), (1.0, 0.5, -0.5, -1.0));
     }
 
     #[test]
