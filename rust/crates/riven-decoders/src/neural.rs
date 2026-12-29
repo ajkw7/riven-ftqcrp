@@ -15,7 +15,7 @@ pub struct TrainOptions {
     pub steps: usize,
     pub batch: usize,
     pub learning_rate: f64,
-    /// Physical error rate of the training samples.
+    /// Physical error rate of the training samples, unless they are given one for each bit.
     pub p: f64,
     pub seed: u64,
 }
@@ -92,7 +92,14 @@ pub struct NeuralDecoder {
 impl NeuralDecoder {
     /// Trains on i.i.d. errors of rate `opts.p`. Deterministic for a given seed.
     pub fn train(problem: DecodingProblem, opts: TrainOptions) -> Self {
-        assert!((0.0..=1.0).contains(&opts.p), "p must be in [0, 1]");
+        let rates = vec![opts.p; problem.checks.num_bits];
+        Self::train_with_rates(problem, &rates, opts)
+    }
+
+    /// As [`Self::train`], with a separate error rate for each bit in place of `opts.p`.
+    pub fn train_with_rates(problem: DecodingProblem, rates: &[f64], opts: TrainOptions) -> Self {
+        assert_eq!(rates.len(), problem.checks.num_bits, "need one rate per bit");
+        assert!(rates.iter().all(|p| (0.0..=1.0).contains(p)), "rates must be in [0, 1]");
         assert!(opts.hidden > 0 && opts.batch > 0, "hidden and batch must be > 0");
         let mut rng = StdRng::seed_from_u64(opts.seed);
         let (n, m, k) = (problem.checks.num_bits, problem.checks.checks.len(), problem.logical_tests.len());
@@ -108,7 +115,7 @@ impl NeuralDecoder {
             let mut gh = vec![0.0; net.hidden.w.len()];
             let mut go = vec![0.0; net.output.w.len()];
             for _ in 0..opts.batch {
-                let e: Vec<bool> = (0..n).map(|_| rng.gen_bool(opts.p)).collect();
+                let e: Vec<bool> = rates.iter().map(|&p| rng.gen_bool(p)).collect();
                 let x = to_input(&net.problem.syndrome(&e));
                 let class = net.problem.logical_class(&e);
                 let h: Vec<f64> = net.hidden.forward(&x).into_iter().map(f64::tanh).collect();

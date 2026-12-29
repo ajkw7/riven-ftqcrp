@@ -41,7 +41,8 @@ pub struct NoiseConfig {
     pub leakage_reset_prob_per_round: f64,
     /// Random-walk standard deviation (per microsecond of elapsed idle
     /// time) applied multiplicatively to T1/T2, modeling slow calibration
-    /// drift over the course of a shot.
+    /// drift over the course of a shot. Each qubit drifts on its own, with
+    /// its own idle time.
     pub drift_sigma_per_us: f64,
     /// Groups of qubits that fail together (shared control line, shared
     /// resonator, etc.), checked once at the start of the shot and again at
@@ -127,7 +128,8 @@ pub struct ExecutionResult {
 #[derive(Debug, Clone)]
 pub struct ShotState {
     leaked: Vec<bool>,
-    drift: f64,
+    /// For each qubit, the factor on its T1 and T2.
+    drift: Vec<f64>,
     circuits: usize,
     circuits_run: usize,
     /// Index of the circuit that this shot's cosmic-ray burst strikes, if any.
@@ -146,7 +148,7 @@ impl ShotState {
         assert!(circuits > 0, "a shot needs at least one circuit");
         Self {
             leaked: vec![false; num_qubits],
-            drift: 1.0,
+            drift: vec![1.0; num_qubits],
             circuits,
             circuits_run: 0,
             burst_in: None,
@@ -691,7 +693,7 @@ pub fn execute_in_shot(
                 apply_idle_window_for_qubit(
                     q,
                     op.start_ns - last_busy_ns[q],
-                    drift,
+                    &mut drift[q],
                     device,
                     noise,
                     tableau,
@@ -754,7 +756,7 @@ pub fn execute_in_shot(
             apply_idle_window_for_qubit(
                 q,
                 sched.total_duration_ns - busy_until,
-                drift,
+                &mut drift[q],
                 device,
                 noise,
                 tableau,
@@ -989,8 +991,8 @@ mod tests {
         let mut gate = Circuit::new(3);
         gate.x(0).measure(1); // qubit 2 idles
         assert!(execute_in_shot(&gate, &device, &noise, &mut shot, &mut tableau, &mut rng).leaked[0]);
-        let drift = shot.drift;
-        assert_ne!(drift, 1.0);
+        let drift = shot.drift.clone();
+        assert_ne!(drift[2], 1.0);
 
         // Still leaked in the next circuit, even with no further noise.
         let mut read = Circuit::new(3);
@@ -1006,6 +1008,34 @@ mod tests {
         let r = execute_in_shot(&reset, &device, &quiet, &mut shot, &mut tableau, &mut rng);
         assert!(!r.leaked[0] && r.events.is_empty());
         assert_eq!(r.measurements, [(0, 0)]);
+    }
+
+    #[test]
+    fn drift_does_not_depend_on_the_number_of_qubits() {
+        let noise = NoiseConfig {
+            idle_decay: true,
+            drift_sigma_per_us: 0.05,
+            ..NoiseConfig::default()
+        };
+        for n in [2, 17] {
+            let device = DeviceProfile::superconducting_transmon(1, n);
+            let mut circuit = Circuit::new(n);
+            circuit.measure(0); // the others idle
+            let idle_us = schedule(&circuit, &device).total_duration_ns / 1000.0;
+            let mut rng = StdRng::seed_from_u64(5);
+            let shots = 4000;
+            let variance = (0..shots)
+                .map(|_| {
+                    let mut shot = ShotState::new(n);
+                    let mut tableau = StabilizerTableau::new(n);
+                    execute_in_shot(&circuit, &device, &noise, &mut shot, &mut tableau, &mut rng);
+                    (shot.drift[n - 1] - 1.0).powi(2)
+                })
+                .sum::<f64>()
+                / f64::from(shots);
+            let expected = 0.05f64.powi(2) * idle_us;
+            assert!((variance / expected - 1.0).abs() < 0.15, "{n} qubits: {variance} instead of {expected}");
+        }
     }
 
     #[test]

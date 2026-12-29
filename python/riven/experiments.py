@@ -209,8 +209,9 @@ def _run_surface_trial_with_plugin_decoder(
     check_to_data = {anc: list(data) for _k, anc, data, _r, _c in checks}
     tableau = riven_rust.StabilizerTableau(num_data + num_ancilla, seed)
 
-    # Collapse into stabilizer ground state
-    _measure_surface_syndrome(tableau, checks, "X")
+    # Collapse into stabilizer ground state. The X checks have random outcomes,
+    # and an error shows as a change from them.
+    x_reference = _measure_surface_syndrome(tableau, checks, "X")
     _measure_surface_syndrome(tableau, checks, "Z")
 
     logical_bit_in = bool(rng.getrandbits(1))
@@ -228,7 +229,7 @@ def _run_surface_trial_with_plugin_decoder(
                 tableau.x(q)
             if rng.random() < p:
                 tableau.z(q)
-        x_defects = _measure_surface_syndrome(tableau, checks, "X")
+        x_defects = sorted(set(x_reference).symmetric_difference(_measure_surface_syndrome(tableau, checks, "X")))
         z_defects = _measure_surface_syndrome(tableau, checks, "Z")
         x_history.append(x_defects)
         z_history.append(z_defects)

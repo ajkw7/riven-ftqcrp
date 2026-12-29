@@ -449,13 +449,15 @@ pub fn run_css_sweep(
             let (px, pz) = code.frame_rates(&noise);
             let build = |kind, rates: Vec<f64>| -> Box<dyn Decoder + Send + Sync> {
                 let problem = code.problem(kind);
-                let mean = (rates.iter().sum::<f64>() / rates.len() as f64).clamp(1e-6, 0.499);
                 match decoder {
-                    CssDecoder::BpOsd => Box::new(BpOsdDecoder::new(problem, mean, 30)),
+                    CssDecoder::BpOsd => Box::new(BpOsdDecoder::with_rates(problem, rates, 30)),
                     CssDecoder::TensorNetwork => {
                         Box::new(TensorNetworkDecoder::new(problem, rates.iter().map(|r| r.clamp(1e-9, 0.499)).collect(), 16))
                     }
-                    CssDecoder::Neural => Box::new(NeuralDecoder::train(problem, TrainOptions { p: mean, ..Default::default() })),
+                    CssDecoder::Neural => {
+                        let rates: Vec<f64> = rates.iter().map(|r| r.clamp(1e-6, 0.499)).collect();
+                        Box::new(NeuralDecoder::train_with_rates(problem, &rates, TrainOptions::default()))
+                    }
                 }
             };
             let (dx, dz) = (build(CheckKind::Z, px), build(CheckKind::X, pz));
@@ -509,6 +511,20 @@ mod tests {
                 pt.analytic_logical_error_rate
             );
         }
+    }
+
+    #[test]
+    fn css_decoders_know_the_rate_of_each_qubit() {
+        // Under pure Z noise, half the qubits of the XZZX code only have X
+        // errors and the other half only Z errors. A decoder that expects the
+        // same rate everywhere fails several times as often (0.04 at d = 5).
+        let code = CssCode::xzzx(5);
+        let points = run_css_sweep(&code, CssDecoder::BpOsd, f64::INFINITY, &[0.1], 20_000, 3);
+        assert!(points[0].logical_error_rate < 0.02, "{}", points[0].logical_error_rate);
+        let code = CssCode::xzzx(3);
+        let rate = |decoder| run_css_sweep(&code, decoder, f64::INFINITY, &[0.1], 20_000, 3)[0].logical_error_rate;
+        let (neural, exact) = (rate(CssDecoder::Neural), rate(CssDecoder::TensorNetwork));
+        assert!(neural < 1.15 * exact, "neural {neural}, exact {exact}");
     }
 
     #[test]

@@ -123,3 +123,26 @@ def test_neighbouring_seeds_share_no_plugin_trials(noop_decoder, monkeypatch):
     used.clear()
     riven.experiments.run_code_sweep("surface", [0.1, 0.2], 50, seed=7, decoder=noop_decoder)
     assert used == first
+
+
+def test_plugin_decoder_sees_only_defects_that_errors_cause():
+    seen = []
+
+    @riven.plugins.register_decoder("recording_fixture")
+    def record(defects, context):
+        seen.append((context["kind"], list(defects)))
+        return []
+
+    try:
+        lattice = riven.riven_rust.SurfaceCodeLattice(3)
+        run = riven.experiments._run_surface_trial_with_plugin_decoder
+        for seed in range(20):
+            result = run(lattice, 0.0, seed, record, rounds=2)
+            assert result["x_defect_history"] == result["z_defect_history"] == [[], []]
+            assert not result["logical_error"]
+        assert len(seen) == 40 and not any(defects for _, defects in seen)
+        # Errors still show.
+        run(lattice, 0.3, 1, record)
+        assert any(defects for kind, defects in seen if kind == "X")
+    finally:
+        riven.plugins.unregister_decoder("recording_fixture")

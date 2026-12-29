@@ -101,3 +101,21 @@ def test_from_device_and_noise_builds_matching_context():
     assert ctx.t1_us == device_summary.t1_us
     assert ctx.idle_decay is True
     assert ctx.crosstalk_strength_rad == 0.2
+
+
+def test_drift_is_separate_for_each_qubit():
+    def t2_factors(idle_qubits):
+        ctx = DenseNoiseContext(t1_us=100.0, t2_us=100.0, idle_decay=True, drift_sigma_per_us=0.05)
+        rng = random.Random(3)
+        dm = riven.riven_cpp.DensityMatrix.from_statevector(riven.riven_cpp.StateVector(3))
+        for q in idle_qubits:
+            ctx.apply_idle_noise(dm, q, idle_time_ns=1000.0, rng=rng)
+        return ctx, dict(ctx._drift_state)
+
+    ctx, drift = t2_factors([0, 1, 2, 1])
+    assert set(drift) == {0, 1, 2}
+    assert len(set(drift.values())) == 3
+    # The first qubit is not affected by what the others do afterwards.
+    assert drift[0] == t2_factors([0])[1][0]
+    ctx.reset_drift()
+    assert not ctx._drift_state

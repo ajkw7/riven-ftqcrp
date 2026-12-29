@@ -21,7 +21,8 @@ class DenseNoiseContext:
     drift_sigma_per_us: float = 0.0
     crosstalk_strength_rad: float = 0.0
     cosmic_ray_rate_per_shot: float = 0.0
-    _drift_state: float = field(default=1.0, init=False, repr=False)
+    # For each qubit that has idled, the factor on its T1 and T2.
+    _drift_state: dict[int, float] = field(default_factory=dict, init=False, repr=False)
 
     @classmethod
     def from_device_and_noise(cls, device_summary, noise_summary) -> "DenseNoiseContext":
@@ -37,7 +38,7 @@ class DenseNoiseContext:
         )
 
     def reset_drift(self) -> None:
-        self._drift_state = 1.0
+        self._drift_state.clear()
 
     def apply_gate_noise(self, dm, targets: list[int]) -> None:
         """Call immediately after applying an intended gate to `targets`."""
@@ -49,16 +50,17 @@ class DenseNoiseContext:
                 dm.apply_kraus(riven_cpp.noise.leakage_kraus(self.leakage_prob_per_gate), [q])
 
     def apply_idle_noise(self, dm, qubit: int, idle_time_ns: float, rng: random.Random) -> None:
-        """Applies thermal-relaxation Kraus noise for an idle window."""
+        """Applies thermal-relaxation Kraus noise for an idle window. Each
+        qubit's T1 and T2 drift on their own, with its own idle time."""
         if not self.idle_decay or idle_time_ns <= 0.0:
             return
         elapsed_us = idle_time_ns / 1000.0
+        drift = self._drift_state.get(qubit, 1.0)
         if self.drift_sigma_per_us > 0.0:
-            self._drift_state = riven_cpp.noise.advance_drift(
-                self._drift_state, elapsed_us, self.drift_sigma_per_us, rng.gauss(0.0, 1.0)
-            )
-        t1 = self.t1_us * self._drift_state
-        t2 = self.t2_us * self._drift_state
+            drift = riven_cpp.noise.advance_drift(drift, elapsed_us, self.drift_sigma_per_us, rng.gauss(0.0, 1.0))
+            self._drift_state[qubit] = drift
+        t1 = self.t1_us * drift
+        t2 = self.t2_us * drift
         dm.apply_kraus(riven_cpp.noise.thermal_relaxation_kraus(t1, t2, elapsed_us), [qubit])
 
     def apply_crosstalk(self, dm, q0: int, q1: int) -> None:
